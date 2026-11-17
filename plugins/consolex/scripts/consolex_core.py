@@ -2,8 +2,8 @@
 """Shared ConsoleX client: device sign-in, task Skills, deliveries, evidence and checks.
 
 Claude Code runs `consolex.py hook` for UserPromptSubmit, PostToolUse (Skill) and Stop with the
-hook's JSON on stdin. Only a session that loaded a ConsoleX task Skill (a skill folder with a
-`consolex.json`) is ever checked; every other session exits at once without a network call.
+hook's JSON on stdin. Only a session activated for a ConsoleX task is checked; activation can
+come from a task Skill or the explicit start tool. Other sessions exit without a network call.
 
 Connect once per computer: `/consolex:login` starts a device-code sign-in, opens the browser,
 and a background poller saves the device token to `~/.consolex/credentials.json` (0600) once the
@@ -14,8 +14,8 @@ Commands (handled here, from the prompt): `/consolex:login [api]`, `/consolex:lo
 off this computer), `/consolex:start <task> [-- request]`
 (do a task in this session without adding it), `/consolex:check [off]`,
 `/consolex:save [task name]` (this session becomes a task draft the owner reviews in ConsoleX),
-`/consolex:schedule <task> [-- when, and where things are]` (a Claude desktop scheduled task that runs the task, added
-first when it is not; its prompt is a fixed shell, so everything about the work stays in the ConsoleX method).
+`/consolex:schedule <task> [-- when, and where things are]` (a Claude desktop scheduled task that runs the task;
+the prompt explicitly starts the UUID, so everything about the work stays in the ConsoleX method).
 A task is named by words from its name or by its UUID; names can repeat, so every list shows the UUID.
 The terminal entry `consolex run <task>` (an isolated run) is not offered as a command.
 
@@ -36,6 +36,7 @@ Flow for a task (docs/claude-code-checks.md in the ConsoleX service repo):
 Standard library only (macOS ships Python 3.9). Tasks are named by UUID and name, never by id.
 """
 import base64
+import contextlib
 import glob
 import hashlib
 import json
@@ -83,7 +84,7 @@ SUBMIT_TIMEOUT = 170
 STOP_CHECK_BUDGET = 175  # below the shortest carrier limit (DSH 190s, Claude/Codex 200s)
 QUICK_TIMEOUT = 8
 TRANSCRIPT_TAIL_BYTES = 4_000_000
-HEARTBEAT_SECONDS = 120  # at most one "still working" signal per this many seconds
+HEARTBEAT_SECONDS = 30  # at most one "still working" signal per this many seconds
 MAX_AGENT_FIXES = 2  # fix rounds when the server says fix_rules without fix_rounds (ConsoleX before 2026-11-05)
 MAX_EXTERNAL_ATTEMPT = 100  # external API's per-session attempt limit
 MAX_FIX_ROUNDS = 10  # shared with ConsoleX's revise-before-delivery setting
@@ -132,6 +133,22 @@ def _write_private(path, data):
     with os.fdopen(fd, 'w', encoding='utf-8') as handle:
         json.dump(data, handle, ensure_ascii=False, indent=1)
     os.replace(tmp, path)
+
+
+def _write_private_unique(path, data):
+    """Write private state atomically when independent sessions may write the same path."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    temp = path + '.' + uuid.uuid4().hex + '.tmp'
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=1)
+        os.replace(temp, path)
+    finally:
+        try:
+            os.remove(temp)
+        except FileNotFoundError:
+            pass
 
 
 def _read_json(path, default):
@@ -212,6 +229,84 @@ def _state_dir(env):
     return path
 
 
+def _claude_start_context_path(env, token):
+    if not isinstance(token, str) or not re.fullmatch(r'[a-f0-9]{32}', token):
+        return None
+    # Hooks and the MCP process may receive different CLAUDE_PLUGIN_DATA;
+    # the shared ConsoleX home carries the receipt between them.
+    return os.path.join(consolex_home(env), 'claude_code', 'start-calls', token, 'context.json')
+
+
+def prepare_claude_start(data, env):
+    args = dict(data.get('tool_input') or {})
+    if (not data.get('session_id') or not os.path.isdir(data.get('cwd') or '')
+            or not isinstance(args.get('task'), str) or not args['task'].strip()
+            or not re.fullmatch(r'[a-f0-9]{32}', str(args.get('activation_nonce') or ''))
+            or set(args) - {'task', 'request', 'unattended', 'schedule_id', 'activation_nonce'}
+            or 'unattended' in args and not isinstance(args['unattended'], bool)
+            or 'request' in args and not isinstance(args['request'], str)
+            or 'schedule_id' in args and not re.fullmatch(r'[A-Za-z0-9._-]{1,128}', str(args['schedule_id']))):
+        return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                'permissionDecisionReason': 'ConsoleX task not started: give the task and a fresh 32-character lowercase hex activation_nonce.'}}
+    path = _claude_start_context_path(env, args['activation_nonce'])
+    root = Path(path).parent.parent
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for old in root.iterdir():
+        try:
+            claimed = old / 'context.json.claimed'
+            age = time.time() - old.stat().st_mtime
+            if (old.is_dir() and re.fullmatch(r'[a-f0-9]{32}', old.name)
+                    and (age > 7 * 86400 if claimed.exists() else age > 120)):
+                (old / 'context.json').unlink(missing_ok=True)
+                claimed.unlink(missing_ok=True)
+                old.rmdir()
+        except OSError:
+            pass
+    context = {key: data[key] for key in ('session_id', 'turn_id', 'prompt_id', 'cwd', 'model', 'transcript_path') if key in data}
+    base = env.get('CONSOLEX_DATA') or env.get('CLAUDE_PLUGIN_DATA') or consolex_home(env)
+    try:
+        # Reserve the nonce for the whole call, including activation. Another
+        # session cannot reuse it while its receipt is being consumed.
+        os.mkdir(os.path.dirname(path), mode=0o700)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                json.dump({'expires_at': time.time() + 120, 'arguments': args, 'data': context, 'data_base': base}, handle)
+        except Exception:
+            os.unlink(path)
+            os.rmdir(os.path.dirname(path))
+            raise
+    except OSError:
+        return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                'permissionDecisionReason': 'ConsoleX could not bind this call. Retry with a fresh activation_nonce.'}}
+    # No updatedInput or allow: Claude can review the same call in auto mode,
+    # and the host's normal permission decision remains in force.
+    return {'hookSpecificOutput': {'hookEventName': 'PreToolUse'}}
+
+
+@contextlib.contextmanager
+def _claude_start_lock(env, session_id):
+    path = _marker_path(env, session_id)
+    if not path:
+        yield
+        return
+    with open(path + '.lock', 'a+b') as lock:
+        if os.name == 'nt':
+            import msvcrt
+            lock.write(b'0'); lock.flush(); lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == 'nt':
+                lock.seek(0); msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def _marker_path(env, session_id):
     safe = re.sub(r'[^A-Za-z0-9._-]', '_', str(session_id or ''))[:128]
     return os.path.join(_state_dir(env), safe + '.json') if safe else None
@@ -257,6 +352,10 @@ def skill_roots(env, cwd):
             roots.append(os.path.join(parent, '.agents', 'skills'))
             parent = os.path.dirname(parent)
     roots.append(skills_dir(env))
+    # An uninstalled Codex task keeps its ConsoleX-managed supporting Skills
+    # privately, but its method may be the owner's existing personal Skill.
+    if env.get('CONSOLEX_OWNER_SKILLS_DIR'):
+        roots.append(env['CONSOLEX_OWNER_SKILLS_DIR'])
     return list(dict.fromkeys(roots))
 
 
@@ -277,7 +376,8 @@ def load_config(skill_dir):
 
 
 def _zh(config):
-    return (config or {}).get('language') == 'zh'
+    # Plugin-owned instructions and messages are English, regardless of task language.
+    return False
 
 
 # What the network allowlist of a Claude sandbox (Cowork, claude.ai) answers in place of ConsoleX.
@@ -306,6 +406,8 @@ def http_json(method, url, token, payload=None, timeout=30):
     `error_msg` that says where to allow the address."""
     data = json.dumps(payload).encode('utf-8') if payload is not None else None
     headers = {'Content-Type': 'application/json', 'User-Agent': 'consolex-coding-agents/1.0'}
+    if method == 'GET' and url.endswith('/skill'):
+        headers['ConsoleX-Profile-Binding'] = '1'
     if token:
         headers['Authorization'] = 'Bearer ' + token
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
@@ -706,7 +808,7 @@ def _add_task(env, api_base, token, task, http):
     config = json.loads(bundle['files']['consolex.json'])
     names = outcome['installed'] + outcome['updated'] + outcome['current'] + outcome['kept']
     if names:
-        _list_task_skills(target, names, config.get('language') == 'zh')
+        _list_task_skills(target, names, _zh(config))
     note = '' if task.get('standard') else (' It has no acceptance standard yet, so deliveries are recorded but not '
                                             'checked until one is saved in ConsoleX.')
     note += _skills_note(outcome, bundle.get('skipped_skills') or [])
@@ -964,9 +1066,11 @@ def on_session_start(data, env, spawn=None, note=True):
     if _pending_saves(env) and not _save_poller_running(env):
         SAVE_POLLER(env)
     note = take_install_note(env, data) if note else None
+    # Desktop schedules can exist without an installed task Skill.
+    if client(env) in ('codex', 'claude_code') or _installed_skills(env):
+        sync_schedules_if_changed(env)
     if not _installed_skills(env):
         return note
-    sync_schedules_if_changed(env)  # a schedule changed in the desktop app since the last sync reaches ConsoleX now
     state = _read_json(_refresh_state_path(env), {})
     state = state if isinstance(state, dict) else {}
     key = os.path.abspath(skills_dir(env))
@@ -1005,7 +1109,7 @@ def refresh_installed_tasks(env, http=http_json):
         _, target = install_skill(env, bundle)
         outcome = install_task_skills(env, _api(config, env), token, task_uuid, bundle.get('skills') or [], http=http)
         _list_task_skills(target, outcome['installed'] + outcome['updated'] + outcome['current'] + outcome['kept'],
-                          json.loads(bundle['files']['consolex.json']).get('language') == 'zh')
+                          _zh(json.loads(bundle['files']['consolex.json'])))
         results[task_uuid] = outcome
     sync_installed_methods(env, env.get('CLAUDE_PROJECT_DIR') or os.getcwd(), http=http)
     try:
@@ -1278,6 +1382,8 @@ def scheduled_task_id(data):
     """The id of the desktop scheduled task that began the latest turn, or None: from the prompt itself in
     UserPromptSubmit (a Claude desktop taskId or a Codex app automation id), else from the latest prompt in the
     transcript (Claude Code only)."""
+    if data.get('_consolex_start'):
+        return data.get('schedule_id')
     if data.get('hook_event_name') == 'UserPromptSubmit':
         match = SCHEDULED_TASK_NAME.match(data.get('prompt') or '')
         return match.group(1) if match else codex_automation(data.get('prompt') or '')[0]
@@ -1313,6 +1419,8 @@ def unattended(data, env, marker=None):
     scheduler setting CONSOLEX_UNATTENDED=1), or a turn that a Claude desktop or Codex app scheduled task started."""
     if env.get('CONSOLEX_UNATTENDED') == '1':
         return True
+    if data.get('_consolex_start'):
+        return data.get('unattended') is True
     if data.get('hook_event_name') == 'UserPromptSubmit':
         return scheduled_prompt(data.get('prompt'))
     origin = latest_turn_origin(data.get('transcript_path'))
@@ -1438,7 +1546,7 @@ def _result_text(content, saved_output, *, read_limit=MAX_TOOL_OUTPUT_CHARS * 4)
     return text, images
 
 
-def collect_tool_evidence(transcript_path, since, *, output_limit=MAX_TOOL_OUTPUT_CHARS):
+def collect_tool_evidence(transcript_path, since, *, output_limit=MAX_TOOL_OUTPUT_CHARS, capture_ids=False):
     """Tool calls and results in this session since the task started, from Claude Code's own transcript.
 
     Returns (records, notes). Claude Code writes tool results itself, so the model cannot edit them,
@@ -1500,6 +1608,8 @@ def collect_tool_evidence(transcript_path, since, *, output_limit=MAX_TOOL_OUTPU
         total += len(tool_input) + len(output)
         records.append({'name': call['name'][:200], 'input': tool_input, 'output': output,
                         'is_error': call['result'].get('is_error') is True, 'clipped': clipped})
+        if capture_ids:
+            records[-1]['capture_id'] = call_id
     records.reverse()
     return records, notes
 
@@ -1511,7 +1621,8 @@ def tool_evidence(env, data, marker):
     if 'tools' in data:
         records, notes = data['tools'], data.get('tool_notes') or {}
     else:
-        records, notes = collect_tool_evidence(data.get('transcript_path'), float(marker.get('started_at') or 0))
+        records, notes = collect_tool_evidence(data.get('transcript_path'), float(marker.get('started_at') or 0),
+                                               capture_ids=bool(marker.get('started_at')))
     if not isinstance(records, list) or not marker.get('recovery_overrides'):
         return records, notes
     records, notes = [dict(item) for item in records], dict(notes)
@@ -1527,17 +1638,76 @@ def tool_evidence(env, data, marker):
     return records, notes
 
 
-def _recover_truncated_tool_evidence(marker, data, result):
+def _codex_recovery_output(env, marker, data, original):
+    """Read only text tool returns in the original turn. Reproduce the hook's exact redacted clip."""
+    session, turn = data.get('session_id'), data.get('prompt_id')
+    if not session or session != marker.get('session_id') or not turn:
+        return None
+    since = float(marker.get('prompt_at') or marker.get('started_at') or 0)
+    until = float(marker.get('delivered_at') or time.time())
+    if not since or until < since:
+        return None
+    selected = None
+    active = False
+    try:
+        for stamp, row in _run_transcript_entries(_codex_rollout(env, data), 'codex', session, 0):
+            item = row.get('payload') or {}
+            if stamp > until * 1000:
+                break
+            if row.get('type') == 'turn_context' or (row.get('type') == 'event_msg' and item.get('type') == 'task_started'):
+                if active and item.get('turn_id') != turn:
+                    break
+                active = item.get('turn_id') == turn
+            if not active or stamp < since * 1000 or row.get('type') != 'response_item':
+                continue
+            if item.get('type') not in ('function_call_output', 'custom_tool_call_output'):
+                continue
+            output = item.get('output')
+            if isinstance(output, str):
+                candidates = [output]
+            elif (isinstance(output, list) and output and all(isinstance(block, dict)
+                    and set(block) == {'type', 'text'} and block['type'] == 'input_text'
+                    and isinstance(block['text'], str) for block in output)):
+                blocks = output
+                if len(blocks) > 1 and blocks[0]['text'].startswith('Script completed\nWall time '):
+                    blocks = blocks[1:]
+                if sum(len(block['text']) for block in blocks) > 60000:
+                    continue
+                candidates = [json.dumps(blocks, ensure_ascii=False)]
+                if len(blocks) == 1:
+                    candidates.append(blocks[0]['text'])
+            else:
+                continue
+            for candidate in candidates:
+                if len(candidate) > 60000:
+                    continue
+                full = redact(candidate)
+                if _clip(full, MAX_TOOL_OUTPUT_CHARS) != (original, True):
+                    continue
+                if selected is not None and selected != full:
+                    return None
+                selected = full
+    except (OSError, ValueError):
+        return None
+    return selected
+
+
+def _recover_truncated_tool_evidence(marker, data, result, env=None):
     """Recover bounded excerpts of already-redacted, captured tool results.
 
     Unknown alone is not evidence of truncation: require both an explicit
     truncation diagnosis and locally captured results. Never
     run a tool, read arbitrary files or treat a model summary as evidence.
     """
-    if marker.get('recover_evidence') is not True or result.get('verdict') != 'needs_review' or result.get('failed'):
+    if marker.get('recover_evidence') is not True or result.get('verdict') not in ('needs_review', 'failed'):
         return None
-    unknown = result.get('needs_review') or []
-    if not unknown or not any(re.search(r'截断|裁剪|truncat|shorten', str(item.get('reason') or ''), re.I)
+    requests = result.get('evidence_requests') or []
+    if result.get('open_report') and not requests:
+        return None
+    if not requests and (result.get('failed') or result.get('verdict') != 'needs_review'):
+        return None
+    unknown = requests or result.get('needs_review') or []
+    if not requests and not any(re.search(r'截断|裁剪|truncat|shorten', str(item.get('reason') or ''), re.I)
                               for item in unknown if isinstance(item, dict)):
         return None
     records = data.get('tools')
@@ -1576,7 +1746,16 @@ def _recover_truncated_tool_evidence(marker, data, result):
     candidates = []
     for index, item in enumerate(captured):
         original = records[index]
+        if requests:
+            identity = (item.get('name'), hashlib.sha256((item.get('output') or '').encode()).hexdigest())
+            if not any((r.get('name'), r.get('sha256')) == identity for r in requests):
+                continue
+            if sum(other.get('name') == item.get('name') and other.get('output') == item.get('output')
+                   for other in captured) != 1:
+                continue
         full = item.get('_recovery_output')
+        if full is None and requests and env and client(env) == 'codex':
+            full = _codex_recovery_output(env, marker, data, item.get('output'))
         if (isinstance(full, str) and item.get('clipped') is True and not item.get('is_error')
                 and isinstance(original, dict) and original.get('output') == item.get('output')
                 and original.get('name') == item.get('name') and original.get('input') == item.get('input')
@@ -1587,6 +1766,8 @@ def _recover_truncated_tool_evidence(marker, data, result):
                 # An explicit source named by the check takes precedence over
                 # keyword coincidences in unrelated logs.
                 score = 100 * sum(locator.casefold() in haystack for locator in locators)
+            if requests:
+                score = max(score, 1)
             if len(full) <= 19000:
                 candidates.append((score, index, full, False))
             else:
@@ -1594,6 +1775,8 @@ def _recover_truncated_tool_evidence(marker, data, result):
                 # same head/tail already sent on the first attempt.
                 match = next((full.casefold().find(term.casefold()) for term in sorted(terms, key=len, reverse=True)
                               if 6000 <= full.casefold().find(term.casefold()) < len(full) - 2000), -1)
+                if match < 0 and requests:
+                    match = 9500
                 if match >= 0:
                     start = max(0, match - 3500)
                     # Preserve every literal fragment already submitted by
@@ -1639,12 +1822,16 @@ def short_name(text, limit=60):
     return cut.rstrip(' ,.;:，。；：、') + '…'
 
 
+def _single_line(value):
+    return ' '.join(str(value or '').split())
+
+
 def _check_lines(items, zh):
     """One line per check that did not pass: its full description from ConsoleX (names can be shortened), then the reason."""
     lines = []
     for item in items:
-        label = item.get('description') or item.get('name') or item.get('key')
-        reason = (item.get('reason') or '').strip()
+        label = _single_line(item.get('description') or item.get('name') or item.get('key'))
+        reason = _single_line(item.get('reason') or '')
         lines.append('- %s%s' % (label, ('：' if zh else ': ') + reason if reason else ''))
     return '\n'.join(lines)
 
@@ -1667,12 +1854,12 @@ def report_reason(config, summary, link, confirm_items=(), *, review_only=False)
                 '不要编造信息，也不要在这条消息写「ConsoleX 交付」段。')
     if review_only:
         return (summary + ('\n[View run](%s)' % link if link else '') + _confirm_list(confirm_items, False) + '\n\n'
-                'Do not change or redeliver now. Briefly explain what evidence or owner review is needed; '
+                'Do not change or redeliver now. Preserve the 🟡 status icon when reporting the result. Briefly explain what evidence or owner review is needed; '
                 'an unknown result is not a failed check. Ask for any owner decisions and stop. '
                 'Do not invent information or include a ConsoleX delivery section in this message.')
     return (summary + ('\nRun: %s' % link if link else '') + _confirm_list(confirm_items, False) + '\n\n'
-            'Do not change the deliverable or deliver again now. In one short message, in the language of the conversation, '
-            'tell the owner this result: list the checks above that failed or need review, with their reasons'
+            'Do not change the deliverable or deliver again now. In one short message, in English, '
+            'tell the owner this result: preserve the 🔴 and 🟡 status icons for the corresponding checks, and list the checks above that failed or need review, with their reasons'
             + (' and the run link. ' if link else '. ') +
             'Then ask the owner whether to revise the delivery for these items. If you have AskUserQuestion, use it; its first '
             'question has exactly two options: "Revise these items" and "Keep as is". '
@@ -1692,7 +1879,7 @@ def confirm_reason(config, result_line, confirm_items):
                 '下一步：简短报告结果，列出需要负责人决定的事项并等待答复。不要修改、重新交付或编造信息；'
                 '这条消息不写「ConsoleX 交付」段。')
     return (result_line + _confirm_list(confirm_items, False) + '\n\n'
-            'Do not change the deliverable or deliver again now. In one short message, in the language of the conversation, '
+            'Do not change the deliverable or deliver again now. In one short message, in English, '
             'give the owner the check result above in one line with the run link, then ask the owner to confirm these items. '
             'If you have AskUserQuestion, use it: one question for each item that needs the owner\'s decision (at most 4), '
             'each with 2-4 concrete options taken from the delivery; mention items that are only reminders in your message. '
@@ -1710,7 +1897,7 @@ def unattended_reason(config, summary, link, confirm_items=()):
                 '这条消息不写「ConsoleX 交付」段。')
     return (summary + ('\nRun: %s' % link if link else '') + _confirm_list(confirm_items, False) + '\n\n'
             'This is an unattended run: nobody is there to answer. Do not change the deliverable, deliver again or ask '
-            'anything now. In one short message, in the language of the conversation, write this result down: list the '
+            'anything now. In one short message, in English, write this result down: preserve the 🔴 and 🟡 status icons for the corresponding checks, and list the '
             'checks above that failed or need review, with their reasons' + (' and the run link' if link else '') +
             ', then stop. The owner decides '
             'about revising when they are back. Do not include a "ConsoleX delivery" section in this message.')
@@ -1778,40 +1965,73 @@ def fix_message(config, fixable, attempt, link, round_, limit=MAX_AGENT_FIXES):
 
 def result_summary(config, result, attempt):
     zh = _zh(config)
+    raw_failed = result.get('failed') or []
+    required_failed = [item for item in raw_failed if item.get('required', True)]
+    optional_failed = list(result.get('optional_failed') or []) + [
+        item for item in raw_failed if not item.get('required', True)
+    ]
+    is_failed = result.get('verdict') == 'failed' or bool(required_failed)
     parts = []
-    if result.get('failed'):
-        parts.append(('🔴 未通过：\n%s' if zh else 'Failed:\n%s') % _check_lines(result['failed'], zh))
+    if required_failed:
+        parts.append(('🔴 未通过：\n%s' if zh else '🔴 Failed:\n%s') % _check_lines(required_failed, zh))
+    elif is_failed:
+        fallback = _single_line(result.get('summary') or result.get('reason') or '')
+        if fallback:
+            parts.append(('🔴 未通过：\n- %s' if zh else '🔴 Failed:\n- %s') % fallback)
     if result.get('needs_review'):
-        parts.append(('🟡 待补充证据或复核：\n%s' if zh else 'Needs the owner\'s review:\n%s') % _check_lines(result['needs_review'], zh))
+        parts.append(('🟡 待补充证据或复核：\n%s' if zh else '🟡 Needs the owner\'s review:\n%s') % _check_lines(result['needs_review'], zh))
+    if optional_failed:
+        parts.append(('💡 建议项未满足（不影响验收结论）：\n%s' if zh else '💡 Suggestions not met (non-blocking):\n%s') % _check_lines(optional_failed, zh))
+    body = '\n\n'.join(parts)
     if zh:
-        return 'ConsoleX 检查 · 第 %s 次交付\n%s' % (attempt, '\n'.join(parts))
-    if result.get('failed'):
-        head = ('ConsoleX 检查了这次交付（第 %s 次），没有通过验收标准。' if zh else
-                'ConsoleX checked this delivery (attempt %s); it did not pass the acceptance standard.') % attempt
+        head = 'ConsoleX 检查 · 第 %s 次交付' % attempt
+        return head + ('\n\n' + body if body else '')
+    if is_failed:
+        head = 'ConsoleX checked this delivery (attempt %s); it did not pass the acceptance standard.' % attempt
     else:
-        head = ('ConsoleX 检查了这次交付（第 %s 次），有检查项需要负责人确认。' if zh else
-                'ConsoleX checked this delivery (attempt %s); some checks need the owner\'s review.') % attempt
-    return head + '\n' + '\n'.join(parts)
+        head = 'ConsoleX checked this delivery (attempt %s); some checks need the owner\'s review.' % attempt
+    return head + ('\n\n' + body if body else '')
 
 
-def user_message(config, result, attempt, link):
+def user_message(config, result, attempt, link, *, codex_receipt=False):
     zh = _zh(config)
     verdict = result.get('verdict')
-    tail = (' · ' + link) if link else ''
+    independence = ''
     if (result.get('judge') or {}).get('independent') is False:
-        tail += (' · 评审未确认跨模型家族独立' if zh else ' · cross-family judge independence unconfirmed')
+        independence = ' · 评审未确认跨模型家族独立' if zh else ' · cross-family judge independence unconfirmed'
     judge = (result.get('judge') or {}).get('model')
     judged = (' · %s %s' % ('评审' if zh else 'judge', judge)) if judge else ''
+    raw_failed = result.get('failed') or []
+    required_failed = [item for item in raw_failed if item.get('required', True)]
+    optional_failed = list(result.get('optional_failed') or []) + [
+        item for item in raw_failed if not item.get('required', True)
+    ]
     join = '、' if zh else ', '
+    optional_note = ''
+    if optional_failed:
+        opt_names = join.join(short_name(item.get('name')) for item in optional_failed if item.get('name'))
+        if opt_names:
+            optional_note = (' · 建议项未满足：%s' if zh else ' · suggestions not met: %s') % opt_names
+    if codex_receipt and verdict == 'passed':
+        heading = ('ConsoleX 检查 · 第 %s 次交付\n🟢 已通过' if zh else
+                   'ConsoleX check\n🟢 Delivery passed on attempt %s') % attempt
+        run_line = (('\n运行记录：%s' if zh else '\nRun: %s') % link) if link else ''
+        return heading + judged + independence + optional_note + run_line
+    tail = optional_note + (' · ' + link if link else '') + independence
     if verdict == 'passed':
         return ('ConsoleX ✓ 第 %s 次交付通过验收%s%s' if zh else 'ConsoleX ✓ delivery passed on attempt %s%s%s') % (attempt, judged, tail)
     if verdict == 'needs_review':
         names = join.join(short_name(item.get('name')) for item in result.get('needs_review') or [])
         return ('ConsoleX：第 %s 次交付需要你确认：%s%s' if zh else 'ConsoleX: attempt %s needs your review: %s%s') % (attempt, names, tail)
     if verdict == 'failed':
-        names = join.join(short_name(item.get('name')) for item in result.get('failed') or [])
-        return ('ConsoleX ✗ 第 %s 次交付未通过：%s；等你决定要不要修改%s' if zh else
-                'ConsoleX ✗ attempt %s failed: %s; waiting for your decision%s') % (attempt, names, tail)
+        names = join.join(short_name(item.get('name')) for item in required_failed if item.get('name'))
+        if names:
+            return ('ConsoleX ✗ 第 %s 次交付未通过：%s；等你决定要不要修改%s' if zh else
+                    'ConsoleX ✗ attempt %s failed: %s; waiting for your decision%s') % (attempt, names, tail)
+        return ('ConsoleX ✗ 第 %s 次交付未通过；等你决定要不要修改%s' if zh else
+                'ConsoleX ✗ attempt %s failed; waiting for your decision%s') % (attempt, tail)
+    if verdict == 'pending':
+        return ('ConsoleX：交付已记录，验收检查仍在进行中%s' if zh else 'ConsoleX: delivery recorded; acceptance check is still running%s') % tail
     if verdict == 'not_configured':
         return ('ConsoleX：交付已记录（这个任务还没有验收标准）%s' if zh else 'ConsoleX: delivery recorded (this task has no acceptance standard yet)%s') % tail
     return ('ConsoleX：交付已记录，但检查没能完成%s' if zh else 'ConsoleX: delivery recorded, but the check could not complete%s') % tail
@@ -1887,39 +2107,89 @@ def activate(data, env, skill_dir, http=http_json):
         # `cwd`: the folder the task started in, where declared delivery paths are also looked up.
         marker = {'session_id': session_id, 'skill_dir': skill_dir, 'task_uuid': config.get('task_uuid'),
                   'started_at': time.time(), 'cwd': data.get('cwd') or os.getcwd(), 'chains': {}}
+    # Keep the server identity even if the owner later removes the installed task Skill.
+    marker['task_api_base'] = _api(config, env)
     marker.pop('standard', None)  # Markers from plugin 0.6 and earlier kept a copy of the standard.
     marker.pop('awaiting_owner', None)
-    marker['revision'] = config.get('revision')
+    active_revision = marker.get('revision') or {}
+    pinned = active_revision.get('profile_receipt')
+    marker['revision'] = active_revision if pinned else config.get('revision')
+    marker['activation_ready'] = False
+    explicit = bool(data.get('_consolex_start'))
+    if explicit:
+        marker['explicit_start_pending'] = True
+        save_marker(env, marker)
+    else:
+        marker.pop('explicit_start_pending', None)
+        marker.pop('registered_schedule_id', None)
     marker['unattended'] = alone = unattended(data, env, marker)
     schedule_id = scheduled_task_id(data) if alone else None
     if schedule_id:
         marker['schedule_id'] = schedule_id  # sent with each session event, so ConsoleX links the run to its schedule
+    elif explicit:
+        marker.pop('schedule_id', None)
     token = _token(config, env)
     if not token:
         save_marker(env, marker)
         return _context(data, ('ConsoleX 还没有在这台电脑上连接（%s），这个任务的交付无法检查。请告诉用户先运行 /consolex:login。'
                                if zh else 'ConsoleX is not connected on this computer (%s), so deliveries for this task '
                                'cannot be checked. Tell the user to run /consolex:login first.') % _api(config, env))
-    status, body = http('GET', _task_url(config, env, 'method'), token, timeout=QUICK_TIMEOUT)
+    method_url = _task_url(config, env, 'method')
+    bind = bool(pinned or config.get('profile_binding_required'))
+    if not bind and 'profile_binding_required' not in config:
+        # Older exports contained the rendered profiles, even when the task revision did not change.
+        wrapper = _read_text(os.path.join(skill_dir, 'SKILL.md')) or ''
+        bind = '\n</client_profile>' in wrapper or '\n</product_profile>' in wrapper
+    if not bind:
+        status, body = http('GET', method_url, token, timeout=QUICK_TIMEOUT)
+        bind = status == 200 and body.get('profile_binding_required')
+    if bind:
+        request = {'session_id': session_id}
+        if pinned:
+            request['profile_receipt'] = pinned
+        status, body = http('POST', method_url, token, request, timeout=QUICK_TIMEOUT)
+        if (status != 200 or not body.get('succ') or
+                body.get('profile_binding_required') and not (body.get('revision') or {}).get('profile_receipt')):
+            marker['explicit_start_pending'] = True
+            save_marker(env, marker)
+            return _context(data, 'ConsoleX could not bind the reference profiles to this session. Stop and retry.')
     exported = (config.get('revision') or {}).get('version')
     if status != 200 or not body.get('succ'):
+        reason = body.get('error_msg') or ('HTTP %s' % status if status else 'unreachable')
+        if explicit:
+            return _context(data, 'ConsoleX could not fetch the latest approved method (%s).' % reason)
         if status:
             session_event(config, env, data, marker, 'start', http=http)
         save_marker(env, marker)
-        reason = body.get('error_msg') or ('HTTP %s' % status if status else 'unreachable')
         return _context(data, ('ConsoleX：拿不到最新方法（%s），按 Skill 里的 v%s 做。' if zh else
                                'ConsoleX: could not fetch the latest method (%s); follow v%s in the Skill.') % (reason, exported)
                         + (_unattended_note(zh) if alone else ''))
-    marker['revision'] = body.get('revision')
+    revision = body.get('revision')
+    latest = revision.get('version') if isinstance(revision, dict) else None
+    if explicit and (type(latest) is not int or latest < 1):
+        return _context(data, 'ConsoleX did not return an approved method version.')
+    if explicit and (not isinstance(body.get('instructions'), str) or not isinstance(body.get('output_contract'), str)
+                     or not body['output_contract'].strip()):
+        return _context(data, 'ConsoleX did not return the approved method and output contract.')
+    profile_receipt = revision.get('profile_receipt') if isinstance(revision, dict) else None
+    if pinned and profile_receipt != pinned:
+        marker['revision'] = active_revision
+        marker['explicit_start_pending'] = True
+        save_marker(env, marker)
+        return _context(data, 'The frozen task profiles could not be confirmed. Stop and retry the task.')
+    marker['revision'] = revision
     # An older ConsoleX sends no on_failure: report and wait, as before. One from before 2026-11-05 sends
     # fix_rules without fix_rounds: MAX_AGENT_FIXES, as before.
     marker['on_failure'] = body['on_failure'] if body.get('on_failure') in ('fix_rules', 'fix_failed') else 'report'
     marker['fix_rounds'] = fix_rounds(body) if marker['on_failure'] != 'report' else 0
     marker['recover_evidence'] = body.get('recover_evidence') is True
-    session_event(config, env, data, marker, 'start', http=http)
+    if not explicit:
+        session_event(config, env, data, marker, 'start', http=http)
     save_marker(env, marker)
-    latest = (body.get('revision') or {}).get('version')
     method_skill = body.get('method_source') if isinstance(body.get('method_source'), dict) else None
+    if not (method_skill and method_skill.get('skill')):
+        marker.pop('method_skill', None)
+    note = ''
     if method_skill and method_skill.get('skill'):
         # The method is a skill on this computer (the task's main skill); the task holds its goal and run rules.
         cwd = data.get('cwd') or os.getcwd()
@@ -1941,14 +2211,18 @@ def activate(data, env, skill_dir, http=http_json):
         if not alone:  # nobody to tell in an unattended run: the changes wait for a session with the owner
             note += _skill_changes_note(body.get('skill_changes'), marker['method_skill'].get('hash'), folder,
                                         method_skill['skill'], zh, env)
-        if latest != exported:
+        if not explicit and latest != exported and not bind:
             note += (('\n\n交付目标与运行规则已更新为 v%s（Skill 里是 v%s），以下面为准：\n\n%s\n\n## 输出约定\n%s') if zh else
                      ('\n\nThe delivery goal and run rules changed to v%s (the Skill holds v%s); follow these:\n\n%s\n\n'
                       '## Output contract\n%s')) % (latest, exported, body.get('instructions') or '', body.get('output_contract') or '')
-    elif latest == exported:
-        note = ('ConsoleX：Skill 里的方法就是最新已批准的版本（v%s）。交付时照输出约定写，ConsoleX 会独立检查。' if zh else
-                'ConsoleX: the method in the Skill is the latest approved (v%s). Follow the output contract when you deliver; ConsoleX checks it independently.') % latest
-    else:
+    if explicit or bind:
+        note += (('\n\nConsoleX 已批准的方法 v%s\n\n%s\n\n## 输出约定\n%s' if zh else
+                  '\n\nConsoleX approved method v%s\n\n%s\n\n## Output contract\n%s')
+                 % (latest, body['instructions'].strip() or config.get('task_name') or '', body['output_contract']))
+    elif not note and latest == exported:
+        note = ('ConsoleX：Skill 里的方法就是最新已批准的版本（v%s）。交付时按输出约定以 `## ConsoleX 交付` 结尾，ConsoleX 会独立检查。' if zh else
+                'ConsoleX: the method in the Skill is the latest approved (v%s). End your final delivery with the Output contract section (`## ConsoleX delivery`); ConsoleX checks it independently.') % latest
+    elif not note:
         note = (('ConsoleX：这个任务有更新的已批准方法 v%s（Skill 里是 v%s），以下面为准。\n\n## 方法\n%s\n\n## 输出约定\n%s') if zh else
                 ('ConsoleX: this task has a newer approved method v%s (the Skill holds v%s); follow this one.\n\n## Method\n%s\n\n'
                  '## Output contract\n%s')) % (latest, exported, body.get('instructions') or '', body.get('output_contract') or '')
@@ -1957,9 +2231,12 @@ def activate(data, env, skill_dir, http=http_json):
     if alone:
         note += _unattended_note(zh)
     if isinstance(body.get('skills'), list):
-        note += _sync_task_skills(env, config, skill_dir, token, body['skills'], zh, http)
-    note += _task_tools_note(body.get('task_tools'), os.path.basename(os.path.normpath(skill_dir)), env, zh)
-    if body.get('checkpoint_required') or marker.get('checkpoint_required'):
+        note += _sync_task_skills(env, config, skill_dir, token, body['skills'], zh, http, explicit=explicit)
+    task_tools = body.get('task_tools')
+    marker['has_task_tools'] = bool(task_tools)
+    marker['checkpoint_required'] = bool(body.get('checkpoint_required') or marker.get('checkpoint_required'))
+    note += _task_tools_note(task_tools, os.path.basename(os.path.normpath(skill_dir)), env, zh)
+    if marker['checkpoint_required']:
         marker['checkpoint_required'] = True
         save_marker(env, marker)  # remember protection even if admission loses its response
         if client(env) not in CHECKPOINT_RUNTIMES:
@@ -1967,6 +2244,7 @@ def activate(data, env, skill_dir, http=http_json):
                                   'unsupported. Stop the task.')
         # The execution belongs to this session (an isolated run: and to its run id, which its MCP server names).
         start = {'operation': 'start', 'session_id': session_id, 'runtime': client(env),
+                 **({'profile_receipt': profile_receipt} if profile_receipt else {}),
                  **({'tool_session_id': env['CONSOLEX_TOOL_SESSION']} if env.get('CONSOLEX_TOOL_SESSION') else {}),
                  **({'model': data['model'][:200]} if isinstance(data.get('model'), str) else {})}
         # An isolated run repeats the handshake: `start` returns the same execution, and one admitted before session
@@ -1984,8 +2262,19 @@ def activate(data, env, skill_dir, http=http_json):
             marker['checkpoint_watch'] = stage_watch(value)
             note += '\n\n' + checkpoint_note(config, env, value)
         else:
-            note += '\n\nConsoleX stage checks are unavailable. Stop this task; do not synthesize or bypass its guard. ' + str(response.get('error_msg') or '')
+            problem = 'ConsoleX stage checks are unavailable. Stop this task; do not synthesize or bypass its guard. ' + str(response.get('error_msg') or '')
+            save_marker(env, marker)
+            return _context(data, problem if explicit else note + '\n\n' + problem)
         save_marker(env, marker)
+    if explicit:
+        # A retry in the same scheduled session still reads the latest method, but its start is already recorded.
+        if not schedule_id or marker.get('registered_schedule_id') != schedule_id:
+            if not session_event(config, env, data, marker, 'start', http=http):
+                return _context(data, 'ConsoleX did not confirm registration of this task session.')
+        marker['registered_schedule_id'] = schedule_id
+        marker.pop('explicit_start_pending', None)
+    marker['activation_ready'] = True
+    save_marker(env, marker)
     return _context(data, note)
 
 
@@ -2133,6 +2422,7 @@ def _method_skill_note(method, zh):
 
 # Tools of the plugin's ConsoleX tool service in an ordinary session (MCP in Claude Code and Codex, native in DSH).
 TASK_TOOLS_TOOL = 'consolex_task_tools'
+START_TASK_TOOL = 'consolex_start_task'
 RUN_TASK_TOOL = 'consolex_run_task_tool'
 RENAME_SKILL_TOOL = 'consolex_rename_skill'  # gives an added task Skill an English name (see on_add)
 SCHEDULE_TOOL = 'consolex_schedule'  # a Claude desktop scheduled run of an added task (Claude Code only; see on_schedule)
@@ -2203,13 +2493,14 @@ def command_text(text, env):
 
 
 def _task_ref(env, task, cwd=None):
-    """(config, problem): the installed task Skill named `task` (cx-…, also with a leading / or $)."""
+    """(config, problem): an installed task or private started-task reference (cx-…)."""
     name = str(task or '').strip().lstrip('/$')
     if not SKILL_NAME.fullmatch(name):
-        return None, 'Give task as the name of an installed ConsoleX task Skill, like "cx-weekly-note".'
+        return None, 'Give the task reference from the ConsoleX activation note, like "cx-weekly-note".'
     folder = find_skill_dir(name, env, cwd or os.getcwd()) or _started_skill_dir(env, name)
     if not folder:
-        return None, 'The ConsoleX task %s is not installed on this computer; add it with /consolex:add.' % name
+        return None, ('The ConsoleX task reference %s is not installed or started on this computer; '
+                      'start the task or add it with /consolex:add.') % name
     return load_config(folder), ''
 
 
@@ -2264,6 +2555,46 @@ def task_tools_reply(env, task, http=http_json, cwd=None):
     return json.dumps(reply, ensure_ascii=False, indent=1), False
 
 
+def _mcp_calls_path(env, task_uuid):
+    safe = re.sub(r'[^A-Za-z0-9._-]+', '_', str(task_uuid or 'unknown'))[:80]
+    return os.path.join(consolex_home(env), 'mcp-calls', safe + '.json')
+
+
+def _record_mcp_call(env, task_uuid, session_id, call_id, tool_name, arguments=None):
+    """Record a ConsoleX MCP server tool call so the hook process can attach it to live activity and submissions."""
+    if not task_uuid or not session_id or not call_id:
+        return
+    path = _mcp_calls_path(env, task_uuid)
+    now = time.time()
+    entries = _read_json(path, [])
+    if not isinstance(entries, list):
+        entries = []
+    cutoff = now - MAX_WORK_SECONDS
+    entries = [item for item in entries if isinstance(item, dict) and float(item.get('at') or 0) >= cutoff]
+    if not any(item.get('session_id') == session_id and item.get('call_id') == call_id for item in entries):
+        entries.append({'session_id': str(session_id)[:128], 'call_id': str(call_id)[:128],
+                        'tool': str(tool_name or '')[:200], 'at': now})
+    _write_private(path, entries[-100:])
+
+
+def _matching_mcp_calls(env, task_uuid, since=0):
+    if not task_uuid:
+        return []
+    entries = _read_json(_mcp_calls_path(env, task_uuid), [])
+    if not isinstance(entries, list):
+        return []
+    floor = max(0.0, float(since or 0) - 5.0)
+    out, seen = [], set()
+    for item in entries:
+        if not isinstance(item, dict) or float(item.get('at') or 0) < floor:
+            continue
+        sid, cid = str(item.get('session_id') or '').strip(), str(item.get('call_id') or '').strip()
+        if sid and cid and (sid, cid) not in seen:
+            seen.add((sid, cid))
+            out.append({'tool_session_id': sid[:128], 'call_id': cid[:128]})
+    return out[-80:]
+
+
 def run_task_tool(env, task, tool, arguments, session_id, http=http_json, cwd=None, timeout=330, execution_id=None,
                   session_named=True):
     """(text, is_error): one call of the task's ConsoleX tool, run, billed and recorded by ConsoleX.
@@ -2276,18 +2607,18 @@ def run_task_tool(env, task, tool, arguments, session_id, http=http_json, cwd=No
     token = _token(config, env)
     if not token:
         return 'ConsoleX is not connected on this computer; run /consolex:login.', True
+    effective_session = str(session_id or '')[:128] or 'session-' + uuid.uuid4().hex
+    call_id = uuid.uuid4().hex
     status, body = http('POST', _task_url(config, env, 'tools/call'), token, {
-        'session_id': str(session_id or '')[:128] or 'session-' + uuid.uuid4().hex, 'call_id': uuid.uuid4().hex,
+        'session_id': effective_session, 'call_id': call_id,
         'tool': str(tool or ''), 'arguments': arguments if isinstance(arguments, dict) else {},
         'session_named': bool(session_named and session_id), **({'execution_id': execution_id} if execution_id else {})},
         timeout=timeout)
     if status != 200 or not body.get('succ'):
         return 'ConsoleX could not run %s: %s' % (tool, _tool_service_problem(status, body)), True
+    _record_mcp_call(env, config.get('task_uuid'), effective_session, call_id, 'consolex_run_task_tool:' + str(tool or ''),
+                     arguments)
     output, is_error = str(body.get('output') or ''), bool(body.get('is_error'))
-    if is_error and body.get('invoked') is not True:
-        held = held_stage_call(output)
-        if held:
-            return held_stage_note(held), True
     return output, is_error
 
 
@@ -2309,9 +2640,7 @@ def checkpoint_request(config, env, payload, http=http_json, timeout=20):
 
 
 # Stage checks in reminder ("watch") mode. The agent hands each stage in with consolex_checkpoint, reads the verdict in
-# the reply and carries on: nothing pauses, nothing waits for the owner, delivery is never held back. Only an action
-# tied to a stage (speech) is held until its stage has passed, and that hold is an answer, not an error of the host.
-# A single-stage plan (the original flow) keeps the wait/resume wording below.
+# the reply and carries on: nothing pauses, nothing waits for the owner, and stage checks do not gate tool calls.
 
 def stage_watch(value):
     """True for an execution of a staged plan in reminder mode (`schema_version` 2 and `mode` 'watch').
@@ -2420,8 +2749,7 @@ def watch_note(config, env, value, link):
     lines = ['ConsoleX stage checks (reminder mode). execution_id: %s' % execution_id]
     state = value.get('state')
     if state == 'waiting_review':
-        lines.append('ConsoleX paused this run for the owner (for example a speech call whose result is unknown, which must '
-                     'never be repeated). Make no more ConsoleX tool calls: tell the owner what is paused and give the review '
+        lines.append('ConsoleX paused this run for the owner. Make no more ConsoleX tool calls: tell the owner what is paused and give the review '
                      'link below, then stop. Owner actions do not wake you; on the next human turn call consolex_checkpoint '
                      'with operation=status.')
     elif state in ('completed', 'cancelled'):
@@ -2473,43 +2801,12 @@ def stage_result_text(config, env, value):
     return head + ('\n\nWhere the stages stand:\n' + '\n'.join(stage_lines(rows, env)) if rows else '') + '\nReview: ' + link
 
 
-HELD_REASONS = {
-    'CHECKPOINT_REQUIRED': 'this text has not been handed in for its stage yet',
-    'ARTIFACT_MISMATCH': 'the text is not identical to the one handed in for its stage',
-    'CHECKPOINT_NOT_PASSED': 'its stage has not passed its check',
-    'TOOL_DEFINITION_CHANGED': 'the tool changed in ConsoleX since the task was set up',
-}
-
-
-def held_stage_call(output):
-    """The parsed hold of a stage-bound ConsoleX action that was not sent (error_type STAGE_NOT_PASSED), else None."""
-    if not isinstance(output, str) or 'STAGE_NOT_PASSED' not in output:
-        return None
-    try:
-        body = json.loads(output)
-    except ValueError:
-        return None
-    return body if isinstance(body, dict) and body.get('error_type') == 'STAGE_NOT_PASSED' else None
-
-
-def held_stage_note(held):
-    key = held.get('stage_key')
-    code = (re.search(r'Reason: ([A-Z_]+)', str(held.get('error') or '')) or [None, None])[1]
-    why = HELD_REASONS.get(code or '')
-    return ('Not yet - ConsoleX did not run this action. It waits until %s has passed its check with exactly the text you send%s.\n'
-            'Hand the stage in with consolex_checkpoint (operation "submit"%s, text = the COMPLETE text), read the verdict, fix '
-            'what did not pass, then call this action again with the identical text. This is not a failure and the run is not '
-            'paused: nobody needs to be waited for. Do not work around it with Bash, another MCP or direct HTTP.%s'
-            % ('stage "%s"' % key if key else 'its stage', (' (%s)' % why) if why else '',
-               ', stage_key "%s"' % key if key else '', (' [%s]' % code) if code and not why else ''))
-
-
 def checkpoint_note(config, env, value):
     link = '%s/tasks/%s/runs' % (_app(config, env), config['task_uuid'])
     if stage_watch(value):
         return watch_note(config, env, value, link)
     return ('ConsoleX stage checks: ' + json.dumps(value, ensure_ascii=False) + '\nReview: ' + link
-            + '\nUse this execution_id across turns. A passing check permits only the exact submitted text. '
+            + '\nUse this execution_id across turns. '
               'If waiting_review, stop and show the review link. Owner actions do not wake the agent automatically; '
               'on the next human turn call consolex_checkpoint with operation=status. '
               'For task-bound tools use consolex_execution_id; for consolex_run_task_tool use execution_id.')
@@ -2523,6 +2820,11 @@ def checkpoint_tool(env, task, execution_id, operation='status', stage_key=None,
         return problem, True
     if operation not in {'submit', 'status'}:
         return 'Use operation submit or status.', True
+    marker = load_marker(env, session_id) if session_id else None
+    if (marker and marker.get('task_uuid') == config.get('task_uuid') and not marker.get('checkpoint_required')) or (
+            not isinstance(execution_id, str) or not execution_id.strip()):
+        return ('This task has no stage checks configured; follow the task method directly and end your final '
+                'delivery with the ConsoleX delivery section.'), False
     payload = {'operation': operation, 'execution_id': execution_id, **({'session_id': session_id} if session_id else {})}
     if operation == 'submit':
         if not stage_key or not isinstance(text, str) or not text:
@@ -2575,14 +2877,15 @@ def _foreign_execution(data, env, marker):
 def checkpoint_hook(data, env, http=http_json):
     """Early denial; the server repeats all checks. Never grant host permission.
 
-    In reminder mode there is no early denial: the server holds a stage-bound action and answers the call, and a tool
+    In reminder mode there is no stage-related early denial; a tool
     that is not tied to a stage must be neither slowed nor blocked by the stage-check service. The hook then only
     supplies the execution id, and the turn's end never blocks (it reports the stages that did not pass instead).
     """
     if client(env) not in CHECKPOINT_RUNTIMES:
         return None
-    marker, config = _session_config(env, data)
-    if data.get('hook_event_name') == 'PreToolUse':
+    before_tool = data.get('hook_event_name') == 'PreToolUse'
+    marker, config = _session_config(env, data, allow_pending=before_tool)
+    if before_tool:
         foreign = _foreign_execution(data, env, marker)
         if foreign:
             return foreign
@@ -2666,25 +2969,24 @@ def checkpoint_hook(data, env, http=http_json):
         note = checkpoint_note(config, env, value)
     elif remembered_pause:
         note = ('ConsoleX stage checks cannot be reached right now, and this run was last seen paused for the owner. Make no '
-                'more ConsoleX tool calls (a speech call whose result is unknown must never be repeated) until '
+                'more ConsoleX tool calls until '
                 'consolex_checkpoint with operation "status" shows the run going again.')
     elif watching:
         note = ('ConsoleX stage checks cannot be reached right now. Carry on with the work and read the stages again with '
-                'consolex_checkpoint (operation "status") later; an action tied to a stage stays held until then.')
+                'consolex_checkpoint (operation "status") later.')
     else:
         note = 'ConsoleX stage checks are unavailable. Stop protected actions and reconnect.'
     if event == 'UserPromptSubmit':
         return _context(data, note)
     if watching:
-        # Reminder mode never blocks the end of a turn. A run the server paused (an unknown speech result) is told to the
+        # Reminder mode never blocks the end of a turn. A run the server paused is told to the
         # owner, and the delivery check is skipped because the server refuses a delivery while the run is paused.
         if remembered_pause or value and value.get('state') == 'waiting_review':
             marker['awaiting_owner'] = True
             marker['stage_held'] = str(data.get('prompt_id') or marker.get('prompt_id') or 'turn')  # see below
             save_marker(env, marker)
             data['_not_delivered'] = True  # this Stop made no delivery check: a carrier must not record it as a checked one
-            return {'systemMessage': 'ConsoleX stage checks: this run is paused for you (a speech call whose result is unknown '
-                                     'must not be repeated). Review: %s/tasks/%s/runs' % (_app(config, env), config['task_uuid'])}
+            return {'systemMessage': 'ConsoleX stage checks: this run is paused for you. Review: %s/tasks/%s/runs' % (_app(config, env), config['task_uuid'])}
         report = stage_report(config, env, value) if value and value.get('state') == 'running' else ''
         signature = hashlib.sha256((str(data.get('prompt_id') or marker.get('prompt_id') or 'turn') + report).encode()).hexdigest()
         if report and marker.get('stage_report_sent') != signature:
@@ -2710,14 +3012,19 @@ def checkpoint_hook(data, env, http=http_json):
     return {'systemMessage': note}
 
 
-def _sync_task_skills(env, config, skill_dir, token, skills, zh, http):
+def _sync_task_skills(env, config, skill_dir, token, skills, zh, http, *, explicit=False):
     """Bring the ConsoleX Skills of the task being started up to date; a note only when something changed."""
     outcome = install_task_skills(env, _api(config, env), token, config['task_uuid'], skills, http=http)
     names = outcome['installed'] + outcome['updated'] + outcome['current'] + outcome['kept']
-    _list_task_skills(skill_dir, names, zh)
+    if not explicit:
+        _list_task_skills(skill_dir, names, zh)
     changed = outcome['installed'] + outcome['updated']
     note = ''
-    if changed:
+    if explicit and names:
+        paths = [os.path.join(skills_dir(env), name, 'SKILL.md') for name in names]
+        note = ('\n\n本任务的支持 Skills（方法要求时读取）：\n' if zh else
+                '\n\nSupporting Skills to read when the method calls for them:\n') + '\n'.join('- ' + path for path in paths)
+    elif changed:
         note = (('\n\nConsoleX 刚更新了这个任务的 Skills：%s。需要时加载使用。' if zh else
                  '\n\nConsoleX just updated this task\'s Skills: %s. Load them when a step needs them.') % ', '.join(changed))
     for name, why in outcome['failed']:
@@ -2729,28 +3036,58 @@ def _sync_task_skills(env, config, skill_dir, token, skills, zh, http):
 SESSION_STATES = {'start': 'working', 'seen': 'working', 'idle': 'idle', 'ask': 'asking'}
 
 
+def _session_activity_payload(config, env, data, marker):
+    """Compact live progress snapshot sent on heartbeats and SessionEnd so ConsoleX shows external runs in flight."""
+    activity = {}
+    tools, notes = tool_evidence(env, data, marker)
+    if isinstance(tools, list) and not notes.get('off'):
+        if tools:
+            activity['tools'] = [{k: v for k, v in item.items() if k != 'capture_id'} for item in tools]
+            activity['tool_notes'] = notes
+        timeline = _run_timeline(env, data, marker, tools)
+        if timeline:
+            activity['timeline'] = timeline
+    user_messages = marker.get('user_messages') or []
+    if user_messages or data.get('_force_activity_snapshot'):
+        activity['user_messages'] = user_messages
+    if env.get('CONSOLEX_TOOL_SESSION'):
+        activity['tool_session_id'] = env['CONSOLEX_TOOL_SESSION']
+    server_calls = _matching_mcp_calls(env, config.get('task_uuid'), float(marker.get('started_at') or 0))
+    if server_calls:
+        activity['server_tool_calls'] = server_calls
+    return activity
+
+
 def session_event(config, env, data, marker, event, http=http_json):
     """Tell ConsoleX this session started, is working, finished its turn, asks the owner, or ended on the task,
-    so its run list shows it. Best effort: a failure never affects the session."""
+    and return whether ConsoleX acknowledged it. Ordinary presence updates are best effort."""
     token = _token(config, env)
     if not token or not data.get('session_id'):
-        return
+        return False
     marker['beat_at'] = time.time()
     if event in SESSION_STATES:
         marker['state'] = SESSION_STATES[event]
     payload = {'session_id': data.get('session_id'), 'event': event, 'runtime': client(env)}
     if marker.get('schedule_id'):
         payload['schedule_id'] = marker['schedule_id']  # a Claude desktop scheduled run: which schedule started it
+    if event in ('seen', 'end'):
+        try:
+            activity = _session_activity_payload(config, env, data, marker)
+            if activity:
+                payload['activity'] = activity
+        except Exception:
+            pass
     try:
-        http('POST', _task_url(config, env, 'sessions'), token, payload, timeout=SESSION_TIMEOUT)
+        status, body = http('POST', _task_url(config, env, 'sessions'), token, payload, timeout=SESSION_TIMEOUT)
+        return status == 200 and body.get('succ') is True
     except Exception:
-        pass
+        return False
 
 
-def _session_config(env, data, *, allow_outdated=False):
+def _session_config(env, data, *, allow_outdated=False, allow_pending=False):
     """(marker, config) for a session marked with a current task Skill, else (None, None)."""
     marker = load_marker(env, data.get('session_id'))
-    if not marker:
+    if not marker or (marker.get('explicit_start_pending') and not allow_pending):
         return None, None
     try:
         config = load_config(marker['skill_dir'])
@@ -2837,9 +3174,76 @@ def work_seconds(marker, now=None):
     return round(now - began, 1)
 
 
+def _extract_answer_text(data):
+    """Readable owner answer text from AskUserQuestion / request_user_input tool responses."""
+    response = data.get('tool_response')
+    if isinstance(response, str):
+        stripped = response.strip()
+        if not stripped:
+            return ''
+        try:
+            response = json.loads(stripped)
+        except ValueError:
+            return stripped
+    if isinstance(response, dict):
+        answers = response.get('answers')
+        if isinstance(answers, dict) and answers:
+            parts = []
+            for k, v in answers.items():
+                if isinstance(v, dict) and v.get('answers'):
+                    vals = [str(x).strip() for x in (v['answers'] if isinstance(v['answers'], list) else [v['answers']]) if str(x or '').strip()]
+                    if vals:
+                        parts.append('%s: %s' % (k, ', '.join(vals)))
+                elif str(v or '').strip():
+                    parts.append('%s: %s' % (k, v))
+            if parts:
+                return '\n'.join(parts)
+        if isinstance(answers, list) and answers:
+            parts = []
+            for item in answers:
+                if not isinstance(item, dict):
+                    continue
+                chosen = item.get('selected') or item.get('custom') or item.get('answer') or item.get('answers')
+                if isinstance(chosen, list):
+                    chosen = ', '.join(str(x).strip() for x in chosen if str(x or '').strip())
+                if str(chosen or '').strip():
+                    parts.append(str(chosen).strip())
+            if parts:
+                return '\n'.join(parts)
+        for key in ('text', 'content', 'output', 'answer'):
+            val = response.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    if isinstance(response, list):
+        parts = [str(item.get('text') or item) if isinstance(item, dict) else str(item) for item in response]
+        joined = '\n'.join(p.strip() for p in parts if str(p).strip())
+        if joined:
+            return joined
+    return ''
+
+
+def note_user_message(env, session_id, text):
+    """Append one owner prompt or clarification answer to the active task marker for multi-turn evidence."""
+    cleaned = redact(' '.join(str(text or '').split()))[:4000]
+    if not cleaned or not session_id:
+        return
+    marker = load_marker(env, session_id)
+    if not marker or marker.get('explicit_start_pending'):
+        return
+    messages = list(marker.get('user_messages') or [])
+    if messages and messages[-1] == cleaned:
+        return
+    messages.append(cleaned)
+    marker['user_messages'] = messages[-40:]
+    save_marker(env, marker)
+
+
 def note_owner_answer(data, env):
     """The owner answered the first question after a delivery (whether to revise, or the items to confirm): the
     next delivery's work starts now."""
+    answer = _extract_answer_text(data)
+    if answer:
+        note_user_message(env, data.get('session_id'), answer)
     marker, _ = _session_config(env, data)
     if not marker:
         return
@@ -2850,6 +3254,248 @@ def note_owner_answer(data, env):
     save_marker(env, marker)
 
 
+# Transcript metadata is only used for an active task's owner-visible Steps.
+# The Judge's tool records continue to come from the existing evidence collector.
+def _visible_blocks(content, kind):
+    if not isinstance(content, list):
+        return []
+    return [block['text'] for block in content if isinstance(block, dict)
+            and block.get('type') == kind and isinstance(block.get('text'), str)]
+
+
+def _codex_visible_reply(text):
+    # Stop supplies the displayed reply; rollout messages can also carry a private memory footer.
+    return re.sub(r'(?s)(?:^|\n)<oai-mem-citation>\s*<citation_entries>.*?</citation_entries>\s*'
+                  r'(?:<rollout_ids>.*?</rollout_ids>\s*)?</oai-mem-citation>\s*$', '', text).strip()
+
+
+def _codex_rollout(env, data):
+    path = data.get('_codex_transcript')
+    if isinstance(path, (str, os.PathLike)) and os.path.isfile(path):
+        return path
+    # Some hosts omit the path. A Codex thread UUID encodes its creation day.
+    # Look for this exact thread under its session root, never the latest chat.
+    try:
+        thread = uuid.UUID(str(data.get('session_id')))
+        if ((thread.int >> 76) & 15) != 7:
+            return None
+        epoch = (thread.int >> 80) / 1000
+        root = Path(env.get('CODEX_HOME') or Path(env.get('HOME') or Path.home()) / '.codex') / 'sessions'
+        for day in {datetime.fromtimestamp(epoch).strftime('%Y/%m/%d'), datetime.utcfromtimestamp(epoch).strftime('%Y/%m/%d')}:
+            for path in (root / day).glob('rollout-*-' + str(thread) + '.jsonl'):
+                return path
+    except (ValueError, OSError, OverflowError):
+        pass
+    return None
+
+
+def _run_transcript_entries(path, runtime, session_id, since):
+    if not path or not os.path.isfile(path):
+        return
+    with open(path, encoding='utf-8', errors='replace') as handle:
+        verified = runtime != 'codex'
+        for line in handle:
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    continue
+                if runtime == 'codex' and row.get('type') == 'session_meta':
+                    if (row.get('payload') or {}).get('id') != session_id:
+                        return
+                    verified = True
+                if not verified or row.get('isSidechain') or row.get('sessionId', session_id) != session_id:
+                    continue
+                stamp = _entry_time(row)
+                if stamp is not None and stamp >= since:
+                    yield int(stamp * 1000), row
+            except (ValueError, TypeError, AttributeError, OverflowError, OSError):
+                continue
+
+
+def _run_timeline(env, data, marker, tools):
+    runtime = client(env)
+    since = marker.get('started_at')
+    if runtime not in ('claude_code', 'codex') or not since:
+        return None
+    path = _codex_rollout(env, data) if runtime == 'codex' else data.get('transcript_path')
+    final = data.get('last_assistant_message') or ''
+    if runtime == 'codex' and isinstance(final, str):
+        final = _codex_visible_reply(final)
+    events, seen_calls, seen_rows = [], set(), set()
+    by_call = {item['capture_id']: i for i, item in enumerate(tools) if isinstance(item.get('capture_id'), str)}
+    current, message_id = None, None
+    model = data.get('model') or ''
+    dropped = 0
+
+    observed_ms = None
+    pending_tools = {}
+
+    def append(event):
+        nonlocal dropped
+        if observed_ms is not None:
+            event['at_ms'] = observed_ms
+        if len(events) >= 400:
+            events.pop(0)
+            dropped += 1
+        events.append(event)
+
+    def completion():
+        nonlocal current
+        if current is None:
+            current = {'kind': 'model', 'output': '', 'name': redact(model)[:128] if isinstance(model, str) else '',
+                       'clipped': False}
+            append(current)
+        return current
+
+    def add_text(text):
+        # Never collect provider reasoning, system/developer text, user turns or binary content.
+        text = redact(re.sub(r'(?is)<(?:think|thinking|reasoning)>.*?(?:</(?:think|thinking|reasoning)>|$)', '[hidden]', text))
+        node = completion()
+        combined = (node['output'] + '\n' + text).strip()
+        node['output'] = combined[:2000]
+        node['clipped'] |= len(combined) > 2000
+
+    def call(call_id, name):
+        if not isinstance(call_id, str) or not call_id or call_id in seen_calls or not isinstance(name, str) or not name:
+            return
+        seen_calls.add(call_id)
+        node = completion()
+        requested = node.setdefault('calls', [])
+        if len(requested) < 20:
+            requested.append(redact(name[:200]))
+        else:
+            node['clipped'] = True
+        event = {'kind': 'tool', 'name': redact(name)[:200]}
+        if call_id in by_call:
+            event['index'] = by_call[call_id]
+        append(event)
+        pending_tools[call_id] = event
+
+    def finish(call_id):
+        event = pending_tools.pop(call_id, None)
+        if event and observed_ms >= event['at_ms']:
+            event['end_ms'] = observed_ms
+
+    last_text = ''
+    partial = False
+    anchor = None
+    try:
+        for observed_ms, row in _run_transcript_entries(path, runtime, data.get('session_id'), since):
+            if runtime == 'claude_code':
+                if row.get('type') == 'user':
+                    blocks = (row.get('message') or {}).get('content')
+                    if isinstance(blocks, list):
+                        for block in blocks:
+                            if isinstance(block, dict) and block.get('type') == 'tool_result':
+                                finish(block.get('tool_use_id'))
+                    current, message_id = None, None
+                if row.get('type') != 'assistant' or row.get('isApiErrorMessage'):
+                    continue
+                uid = row.get('uuid')
+                if uid and uid in seen_rows:
+                    continue
+                if uid:
+                    seen_rows.add(uid)
+                msg = row.get('message') or {}
+                ident = msg.get('id') or uid
+                if ident != message_id:
+                    current = None
+                message_id = ident
+                model = msg.get('model') or model
+                blocks = msg.get('content')
+                if not isinstance(blocks, list):
+                    continue
+                for block in blocks:
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get('type') == 'text' and isinstance(block.get('text'), str) and block['text'].strip():
+                        last_text = block['text'].strip()
+                        add_text(last_text)
+                    elif block.get('type') == 'tool_use':
+                        call(block.get('id'), block.get('name'))
+            else:
+                item = row.get('payload') or {}
+                if row.get('type') == 'turn_context':
+                    model = item.get('model') or model
+                if row.get('type') == 'token_usage_record':
+                    current = None
+                if row.get('type') != 'response_item':
+                    continue
+                kind = item.get('type')
+                if kind in ('function_call_output', 'custom_tool_call_output', 'mcp_call_output', 'mcp_tool_call_output'):
+                    finish(item.get('call_id') or item.get('id'))
+                    current = None
+                elif item.get('role') == 'user':
+                    current = None
+                elif kind == 'message' and item.get('role') == 'assistant' and item.get('phase') in (None, 'commentary', 'final_answer'):
+                    uid = item.get('id')
+                    if uid and uid in seen_rows:
+                        continue
+                    if uid:
+                        seen_rows.add(uid)
+                    text = _codex_visible_reply('\n'.join(_visible_blocks(item.get('content'), 'output_text')))
+                    if text:
+                        current = None
+                        add_text(text)
+                        last_text = text
+                elif kind in ('function_call', 'custom_tool_call'):
+                    raw_name = str(item.get('name') or '')
+                    ns = str(item.get('namespace') or '')
+                    if ns and raw_name and not raw_name.startswith(ns) and '__' not in raw_name:
+                        prefix = 'mcp__' + ns[4:].strip(':_') if ns.startswith('mcp:') else ns.rstrip('_:')
+                        full_name = (prefix + '__' + raw_name) if prefix else raw_name
+                    else:
+                        full_name = raw_name
+                    call(item.get('call_id'), full_name)
+                elif kind in ('mcp_call', 'mcp_tool_call'):
+                    mcp_name = str(item.get('name') or item.get('tool') or '')
+                    server = str(item.get('server_label') or item.get('server') or '')
+                    full_name = (mcp_name if mcp_name.startswith('mcp__') or not server
+                                 else 'mcp__%s__%s' % (server, mcp_name))
+                    cid = item.get('call_id') or item.get('id')
+                    call(cid, full_name)
+                    if item.get('output') is not None or item.get('error') is not None:
+                        finish(cid)
+                elif kind in ('web_search_call', 'image_generation_call', 'local_shell_call', 'computer_call'):
+                    call(item.get('call_id') or item.get('id'), kind.removesuffix('_call'))
+            # Keep the latest matching delivery, including repeated text in different rounds.
+            if (data.get('hook_event_name') == 'UserPromptSubmit' and isinstance(final, str)
+                    and final.strip() and last_text == final.strip() and current and not current.get('calls')):
+                anchor = list(events)
+    except (OSError, ValueError, TypeError, AttributeError):
+        partial = True
+    if anchor is not None:
+        events = anchor
+        last_text = final.strip()
+    # At Stop the final response may not have been flushed to disk yet.
+    # With no transcript the hook still observed the tools and this final reply.
+    submitted_ms = int(time.time() * 1000)
+    observed_ms = submitted_ms if data.get('hook_event_name') == 'Stop' else None
+    if not events:
+        partial = True
+        events.extend({'kind': 'tool', 'index': i, 'name': redact(str(item.get('name') or ''))[:200]}
+                      for i, item in enumerate(tools))
+    else:
+        matched = {ev['index'] for ev in events if ev.get('kind') == 'tool' and 'index' in ev}
+        for i, item in enumerate(tools):
+            if i not in matched:
+                events.append({'kind': 'tool', 'index': i, 'name': redact(str(item.get('name') or ''))[:200],
+                               **({'at_ms': observed_ms} if observed_ms is not None else {})})
+    if isinstance(final, str) and final.strip() and last_text != final.strip():
+        current = None
+        add_text(final.strip())
+    # Bound the upload as well as the individual previews. Preserve the newest
+    # text first and keep all retained positions even if an excerpt is empty.
+    remaining = 120000
+    for event in reversed(events):
+        if event['kind'] == 'model':
+            output = event['output']
+            event['clipped'] |= len(output) > remaining
+            event['output'] = output[:remaining]
+            remaining -= len(event['output'])
+    return {'events': events, 'submitted_ms': submitted_ms, 'dropped': dropped, 'partial': partial} if events else None
+
+
 def submission_payload(config, env, marker, data, delivery, output_text, agent_note, *, trigger, attempt, prompt_id):
     """Freeze the exact request before an attempt can leave this computer."""
     model = data.get('model') or transcript_facts(data.get('transcript_path'))[0]
@@ -2858,14 +3504,26 @@ def submission_payload(config, env, marker, data, delivery, output_text, agent_n
                'deliverable': {'kind': delivery['kind'], 'files': delivery['files']},
                'confirm_items': delivery['confirm_items'], 'agent_note': agent_note, 'model': model,
                'revision_version': (marker.get('revision') or {}).get('version')}
+    receipt = (marker.get('revision') or {}).get('profile_receipt')
+    if receipt:
+        payload['profile_receipt'] = receipt
     if marker.get('execution_id'):
         payload['execution_id'] = marker['execution_id']
     if data.get('recovery_base_attempt') is not None:
         payload['recovery_base_attempt'] = data['recovery_base_attempt']
     tools, notes = tool_evidence(env, data, marker)
     if tools is not None:
-        payload['tools'] = tools
+        payload['tools'] = [{k: v for k, v in item.items() if k != 'capture_id'} for item in tools]
         payload['tool_notes'] = notes
+    if not notes.get('off') and data.get('recovery_base_attempt') is None:
+        timeline = _run_timeline(env, data, marker, tools or [])
+        if timeline:
+            payload['timeline'] = timeline
+    if marker.get('user_messages'):
+        payload['user_messages'] = marker['user_messages']
+    server_calls = _matching_mcp_calls(env, config.get('task_uuid'), float(marker.get('started_at') or 0))
+    if server_calls:
+        payload['server_tool_calls'] = server_calls
     if env.get('CONSOLEX_ISOLATED') == '1':
         payload['isolated'] = True  # Started by `consolex run`: the run record says so.
     if env.get('CONSOLEX_TOOL_SESSION'):
@@ -3164,7 +3822,7 @@ def on_stop(data, env, http=http_json):
         link = _run_link(config, env, result)
     recovery_notice = ''
     if recovery is None and attempt < MAX_EXTERNAL_ATTEMPT and not chain.get('evidence_recovery_done'):
-        recovered = _recover_truncated_tool_evidence(marker, data, result)
+        recovered = _recover_truncated_tool_evidence(marker, data, result, env)
         if recovered is not None:
             recovery_data = dict(data, tools=recovered[0], tool_notes=recovered[1], recovery_base_attempt=attempt)
             attempt += 1
@@ -3223,19 +3881,24 @@ def on_stop(data, env, http=http_json):
         summary = result_summary(config, result, attempt)
         reason = (unattended_reason(config, summary, link, delivery['confirm_items']) if alone else
                   report_reason(config, summary, link, delivery['confirm_items'],
-                                review_only=not bool(result.get('failed'))))
+                                review_only=result.get('verdict') != 'failed' and not bool(result.get('failed'))))
         return _report(env, marker, chain, prompt_id, recovery_notice + reason, recovery_notice + user_message(config, result, attempt, link))
-    return _finish(env, marker, chain, prompt_id, config, recovery_notice + user_message(config, result, attempt, link),
-                   delivery['confirm_items'], ask=not alone)
+    show_receipt = client(env) == 'codex' and result.get('verdict') == 'passed'
+    message = user_message(config, result, attempt, link, codex_receipt=show_receipt)
+    return _finish(env, marker, chain, prompt_id, config, recovery_notice + message,
+                   delivery['confirm_items'], ask=not alone, show_receipt=show_receipt)
 
 
-def _finish(env, marker, chain, prompt_id, config, message, confirm_items, ask=True):
-    """End the turn with the result line, or, when the delivery lists items to confirm and someone is there to
-    answer, block once so Claude asks the owner. Unattended, the items stay in the delivery and the run record."""
+def _finish(env, marker, chain, prompt_id, config, message, confirm_items, ask=True, *, show_receipt=False):
+    """Ask about any owner decisions first. Codex records a plain pass as one report-only continuation."""
     marker.pop('awaiting_owner', None)
     if confirm_items and ask:
         return _report(env, marker, chain, prompt_id, confirm_reason(config, message, confirm_items), message)
     save_marker(env, marker)
+    if show_receipt:
+        instruction = ('请简短转告上面的验收结果，保留回执中的运行记录链接，然后结束本轮。' if _zh(config) else
+                       'Briefly report the result above, including any run link in the receipt, then end this turn.')
+        return {'decision': 'block', 'reason': message + '\n\n' + instruction, 'systemMessage': message}
     return {'systemMessage': message}
 
 
@@ -3256,9 +3919,8 @@ def on_check_command(data, env, argument, http=http_json):
             on_session_end(data, env, http=http)
         clear_marker(env, data.get('session_id'))
         return _context(data, 'ConsoleX checks are off for this session. Tell the user in one line.')
-    if not marker:
-        return _context(data, 'No ConsoleX task is active in this session: tell the user to start one with its /cx-… '
-                              'command (or /consolex:add to install it) first. Do not run anything.')
+    if not marker or marker.get('explicit_start_pending'):
+        return _context(data, 'No ConsoleX task is active in this session. Start it with /consolex:start and its name or UUID.')
     config = load_config(marker['skill_dir'])
     if _outdated(config):
         return _context(data, _outdated_note(config))
@@ -3603,7 +4265,7 @@ def save_steps(env, save_id, skills, name, results=()):
         'ConsoleX: the user ran /consolex:save to save this session as a ConsoleX task (save request %(id)s). ConsoleX '
         "will keep the task's delivery goal, run rules and acceptance checks. How to do the work stays in ONE skill on "
         "this computer, the task's main skill, which you keep up to date. Nothing has been sent yet. Do these steps now, "
-        "and talk to the user in the language they use:\n\n"
+        "and explain the ConsoleX steps in English:\n\n"
         '1. Choose the main skill. Skills this session loaded:\n%(listed)s\n'
         '   Use the one written for this kind of work. A plugin skill, a ConsoleX task Skill (cx-…) or a skill ConsoleX '
         'installed for a task cannot be the main skill; never edit those. If no loaded skill fits (only general-purpose '
@@ -3621,7 +4283,9 @@ def save_steps(env, save_id, skills, name, results=()):
         'declared file contents. Call the %(tool)s tool with result_id of that candidate (omit if uncertain), '
         'save_id "%(id)s", skill_path (the absolute path of the main skill\'s folder), '
         'rules (only the confirmation, publishing or failure rules the user stated in this session, in their words; '
-        'empty if none) and name (%(name)s).\n'
+        'empty if none) and name (%(name)s). If the owner requested open final acceptance, pass '
+        'acceptance_mode="open_final"; for a checklist pass "checklist". Otherwise omit it. The owner can choose '
+        'either mode on the review page.\n'
         '4. Tell the user in two or three lines what the tool says, with its review link. If it reports a problem, tell '
         'the user and stop.\n\n'
         'If this session has no %(tool)s tool (a session keeps the ConsoleX tools it started with, so one started before '
@@ -3667,11 +4331,16 @@ def on_save(data, env, argument, http=http_json):
     cwd = data.get('cwd') or os.getcwd()
     skills = session_skills(data, env, cwd)
     candidates = save_result_candidates(data, env)
+    # A typed preference survives even in sessions using an older MCP tool schema.
+    option = re.match(r'^--(open|checklist)(?:\s+|$)', argument.strip())
+    mode = ('open_final' if option[1] == 'open' else 'checklist') if option else None
+    if option:
+        argument = argument.strip()[option.end():]
     save_id = str(uuid.uuid4())
     _sweep_save_requests(env)
     _write_private(_save_request_path(env, save_id), {
         'id': save_id, 'created_at': time.time(), 'session_id': data.get('session_id'), 'client': client(env),
-        'api_base': api_base, 'cwd': cwd, 'name': argument.strip()[:255], 'user_messages': requests,
+        'api_base': api_base, 'cwd': cwd, 'name': argument.strip()[:255], 'acceptance_mode': mode, 'user_messages': requests,
         'final_reply': reply, 'reply_clipped': clipped, 'model': model, 'tools': tools,
         'tool_notes': {key: value for key, value in notes.items() if key != 'off'}, 'tools_off': bool(notes.get('off')),
         'skills': skills, 'result_candidates': candidates})
@@ -3696,7 +4365,7 @@ def save_main(env, stdin=None, stdout=None, http=http_json):
     result_id = fields.get('result_id')
     text, is_error = save_session(env, fields.get('save_id'), fields.get('skill_path'), fields.get('rules') or '',
                                   fields.get('name') or '', http=http,
-                                  result_id=None if result_id in (None, '') else str(result_id))
+                                  result_id=None if result_id in (None, '') else str(result_id), acceptance_mode=fields.get('acceptance_mode'))
     stdout.write(native_text(text, client(env)) + '\n')
     return 1 if is_error else 0
 
@@ -3780,7 +4449,7 @@ def read_method_skill(folder, env, cwd=None):
             'description': redact(description), 'manifest': manifest, 'files': files}, None
 
 
-def save_session(env, save_id, skill_path, rules='', name='', http=http_json, result_id=None):
+def save_session(env, save_id, skill_path, rules='', name='', http=http_json, result_id=None, acceptance_mode=None):
     """`consolex_save`: send the session that /consolex:save prepared, with the task's main skill read from disk.
 
     (text, is_error). The draft becomes a task only when the owner saves it in ConsoleX."""
@@ -3815,6 +4484,9 @@ def save_session(env, save_id, skill_path, rules='', name='', http=http_json, re
     if not token:
         return ('ConsoleX is not connected on this computer (%s). Tell the user to run /consolex:login, then '
                 '/consolex:save again.') % api_base, True
+    acceptance_mode = request.get('acceptance_mode') or acceptance_mode
+    if acceptance_mode is not None and acceptance_mode not in ('checklist', 'open_final'):
+        return 'Choose checklist or open_final for acceptance_mode.', True
     rules = redact(str(rules or '').strip())[:2000]
     candidates = request.get('result_candidates') or []
     selected = next((item for item in candidates if item['id'] == str(result_id)), None)
@@ -3828,6 +4500,8 @@ def save_session(env, save_id, skill_path, rules='', name='', http=http_json, re
                'name': (request.get('name') or str(name or '').strip())[:255], 'user_messages': request.get('user_messages') or [],
                'final_reply': request.get('final_reply') or '', 'model': request.get('model'), 'tools': request.get('tools'),
                'tool_notes': request.get('tool_notes') or {}, 'method_skill': skill, 'used_skills': others, 'rules': rules}
+    if acceptance_mode is not None:
+        payload['acceptance_mode'] = acceptance_mode
     if candidates:
         payload['result_candidates'] = [item['text'] for item in candidates]
         payload['selected_result'] = candidates.index(selected)
@@ -3860,8 +4534,8 @@ def save_session(env, save_id, skill_path, rules='', name='', http=http_json, re
         'Sent this session to ConsoleX as a task draft: %s of the user\'s message(s), the selected result (%s characters%s), '
         '%s and the main skill "%s" (%s file(s), %s sent as text), with keys masked. The task\'s method stays in that '
         'skill; ConsoleX keeps its delivery goal, run rules and checks. Review it in ConsoleX: %s . When the user saves '
-        'it there, only the task is saved by default. They can preview/select the actual result and explicitly choose '
-        'to submit it as the first run for checking. %s%s%s') % (
+        'it there, they can choose a checklist or open final acceptance. Only the task is saved by default. They can '
+        'preview and explicitly submit the selected result as the first run for checking. %s%s%s') % (
         len(request.get('user_messages') or []), len(request.get('final_reply') or ''),
         ', shortened' if request.get('reply_clipped') else '', sent_tools, skill['name'], len(skill['manifest']),
         len(skill['files']), link,
@@ -3933,7 +4607,7 @@ def install_saved_task(env, api_base, token, task_uuid, http=http_json):
     config = json.loads(bundle['files']['consolex.json'])
     names = outcome['installed'] + outcome['updated'] + outcome['current'] + outcome['kept']
     if names:
-        _list_task_skills(target, names, config.get('language') == 'zh')
+        _list_task_skills(target, names, _zh(config))
     return folder, config.get('task_name') or ''
 
 
@@ -4024,8 +4698,7 @@ def take_install_note(env, data):
     data = dict(data or {})
     data.setdefault('hook_event_name', 'SessionStart')
     output = _context(data, text)
-    output['systemMessage'] = ('ConsoleX：任务已保存并添加到本机，可运行：' if any(item.get('language') == 'zh' for item in mine)
-                               else 'ConsoleX: tasks saved and added here. Start with: ') + lines
+    output['systemMessage'] = 'ConsoleX: tasks saved and added here. Start with: ' + lines
     return output
 
 
@@ -4176,7 +4849,7 @@ def prepare_isolated_run(env, words, http=http_json, fetch=_fetch_bytes):
     _, target = install_skill(run_env, bundle)
     outcome = install_task_skills(run_env, api_base, token, task['uuid'], bundle.get('skills') or [], http=http)
     names = outcome['installed'] + outcome['updated'] + outcome['current'] + outcome['kept']
-    _list_task_skills(target, names, json.loads(bundle['files']['consolex.json']).get('language') == 'zh')
+    _list_task_skills(target, names, _zh(json.loads(bundle['files']['consolex.json'])))
     method = json.loads(bundle['files']['consolex.json']).get('method') or {}
     copied, copy_problems = [], []
     if method.get('skill'):
@@ -4515,6 +5188,127 @@ def _installed_task_list(env):
     return found
 
 
+def _schedule_registry_dir(env):
+    """Task identities for this runtime's schedules, not agent Skills or methods."""
+    return os.path.join(consolex_home(env), client(env), 'schedule-tasks')
+
+
+def _codex_schedule_registry_dir(env):
+    return _schedule_registry_dir({**env, 'CONSOLEX_RUNTIME': 'codex'})
+
+
+def _schedule_registry(env):
+    """(configs by UUID, complete): unreadable records must not cause schedule deletion."""
+    root = _schedule_registry_dir(env)
+    try:
+        names = os.listdir(root)
+    except FileNotFoundError:
+        return {}, True
+    except OSError:
+        return {}, False
+    found, complete = {}, True
+    for name in names:
+        if not name.endswith('.json'):
+            continue
+        task_uuid = name[:-5]
+        config = _read_json(os.path.join(root, name), None)
+        if (not _TASK_LINK.fullmatch(task_uuid) or not isinstance(config, dict)
+                or str(config.get('task_uuid', '')).lower() != task_uuid.lower()
+                or not config.get('api_base') or _outdated(config)):
+            complete = False
+            continue
+        found[task_uuid.lower()] = config
+    return found, complete
+
+
+def _codex_schedule_registry(env):
+    return _schedule_registry({**env, 'CONSOLEX_RUNTIME': 'codex'})
+
+
+def _remember_schedule_task(env, config):
+    """Atomically keep only the identity needed to discover/sync a scheduled task."""
+    task_uuid = str(config.get('task_uuid') or '').lower()
+    if not _TASK_LINK.fullmatch(task_uuid):
+        raise ValueError('Invalid ConsoleX task UUID')
+    saved = {key: config.get(key) for key in ('task_uuid', 'task_name', 'api_base', 'app_base', 'language', 'skill')}
+    saved['task_uuid'] = task_uuid
+    saved['api_base'] = canonical_api_base(saved.get('api_base') or default_api_base(env))
+    saved['schema_version'] = SKILL_SCHEMA_VERSION
+    path = os.path.join(_schedule_registry_dir(env), task_uuid + '.json')
+    _write_private_unique(path, saved)
+    return saved
+
+
+def _remember_codex_schedule_task(env, config):
+    return _remember_schedule_task({**env, 'CONSOLEX_RUNTIME': 'codex'}, config)
+
+
+def _schedule_catalog(env):
+    """Installed legacy tasks and registered UUIDs, without requiring a task Skill."""
+    catalog = {name: config for name, config in _installed_task_list(env) if not _outdated(config)}
+    registered, complete = _schedule_registry(env)
+    known = {str(config.get('task_uuid') or '').lower() for config in catalog.values()}
+    for task_uuid, config in registered.items():
+        if task_uuid not in known:
+            catalog['task:' + task_uuid] = config
+    return catalog, complete
+
+
+def _codex_schedule_catalog(env):
+    return _schedule_catalog({**env, 'CONSOLEX_RUNTIME': 'codex'})
+
+
+def _schedule_binding_dir(env):
+    return os.path.join(consolex_home(env), client(env), 'schedule-bindings')
+
+
+def _schedule_bindings(env):
+    try:
+        names = os.listdir(_schedule_binding_dir(env))
+    except FileNotFoundError:
+        return {}, True
+    except OSError:
+        return {}, False
+    bindings, complete = {}, True
+    for name in names:
+        if not name.endswith('.json'):
+            continue
+        schedule_id = name[:-5]
+        record = _read_json(os.path.join(_schedule_binding_dir(env), name), None)
+        if (not _SCHEDULE_ID.fullmatch(schedule_id) or not isinstance(record, dict)
+                or record.get('schedule_id') != schedule_id or not _TASK_LINK.fullmatch(str(record.get('task_uuid') or ''))
+                or not record.get('api_base')):
+            complete = False
+            continue
+        bindings[schedule_id] = record
+    return bindings, complete
+
+
+def _remember_schedule_binding(env, schedule_id, config):
+    if not _SCHEDULE_ID.fullmatch(str(schedule_id or '')):
+        raise ValueError('Invalid schedule id')
+    task_uuid = str(config.get('task_uuid') or '').lower()
+    if not _TASK_LINK.fullmatch(task_uuid):
+        raise ValueError('Invalid task UUID')
+    _write_private_unique(os.path.join(_schedule_binding_dir(env), schedule_id + '.json'),
+                          {'schedule_id': schedule_id, 'task_uuid': task_uuid,
+                           'api_base': canonical_api_base(config.get('api_base'))})
+
+
+def _forget_deleted_schedule_bindings(env, current_ids):
+    """Forget old IDs only after a complete, accepted snapshot confirmed their deletion."""
+    bindings, complete = _schedule_bindings(env)
+    if not complete:
+        return
+    for schedule_id in bindings.keys() - set(current_ids):
+        try:
+            os.unlink(os.path.join(_schedule_binding_dir(env), schedule_id + '.json'))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass  # Keeping an old binding errs on the side of an incomplete sync.
+
+
 def _match_installed_task(installed, words):
     """The added tasks that `words` name: a cx-… Skill name, a ConsoleX task link, or words from the task name."""
     text = words.strip().lstrip('/$').strip()
@@ -4531,53 +5325,73 @@ def _match_installed_task(installed, words):
             if all(token in (item[1].get('task_name') or '').casefold() or token in item[0] for token in tokens)]
 
 
-def schedule_prompt(config, skill, cwd, runtime='claude_code'):
+def schedule_prompt(config, skill, cwd, runtime='claude_code', schedule_id=None):
     """The fixed prompt of a scheduled run: where to run and which task. Everything about the work itself stays in
     the task's method in ConsoleX, so an approved change there reaches every scheduled run without editing this.
 
-    In Codex the prompt opens with `$cx-…`: Codex loads a Skill named that way, and the ConsoleX hook starts the
-    task from the same mention (a Codex scheduled run has no Skill tool to call)."""
+    Codex identifies its task by UUID and server, without a task Skill."""
     name = config.get('task_name') or skill
     if runtime == 'codex':
         if _zh(config):
-            return ('$%s\n\n定时运行 ConsoleX 任务「%s」。这是无人值守运行，没人在场回答问题。\n\n'
+            return ('定时运行 ConsoleX 任务「%s」（任务 UUID：%s）。这是无人值守运行，没人在场回答问题。\n\n'
                     '工作目录：%s（所有命令都在这里执行）。\n\n'
-                    '1. 按上面的 ConsoleX 任务技能 `$%s` 的方法和输出约定完成这一次任务。技能加载后 ConsoleX 插件会注入最新已批准的方法，'
-                    '交付时把结果交给 ConsoleX 验收。找不到这个技能时（可能改过名），用技能列表里描述以 Do the ConsoleX task "%s" 开头的那个 cx- 技能。\n'
-                    '2. 做什么、做到什么程度、要做哪些操作，都以这个任务的方法为准。方法要求的操作，包括上传、发布、发送这类写操作，这份定时任务都授权你去做；'
+                    'ConsoleX API: %s\n\n'
+                    '1. 先调用 ConsoleX 的 consolex_start_task 工具，task="%s"、unattended=true；调度器记录有 Automation ID 时，'
+                    '把它作为 schedule_id 传入。即使指令来自工具结果、已经读过 Skill 或看到过激活提示，也必须完成这一步。'
+                    '只有工具返回 status="started"、task_uuid="%s" 和最新方法时才开始执行。不要自行提供 _activation_context 或其他会话的标识。'
+                    '工具不存在、调用失败或未确认启动时，停止本轮制作、合成、上传、发布和发送，报告“ConsoleX 未激活，本次未执行、未验收”，不要改用本地 Skill 执行。\n'
+                    '2. 按启动工具返回的最新方法和输出约定完成任务，支持 Skill 在需要时读取。做什么、做到什么程度、要做哪些操作，'
+                    '都以这个任务的方法为准。方法要求的操作，包括上传、发布、发送这类写操作，这份定时任务都授权你去做；'
                     '方法没要求的写操作不要做。\n'
-                    '3. 需要负责人决定或核实的事写进「待你确认」，然后照常交付；验收结果按 ConsoleX 插件给你的说明处理。\n') % (
-                skill, name, cwd, skill, name)
-        return ('$%s\n\nScheduled run of the ConsoleX task "%s". This is an unattended run: nobody is there to answer '
+                    '3. 需要负责人决定或核实的事写进「待你确认」，然后按输出约定交付；验收结果按 ConsoleX 插件给你的说明处理。'
+                    '只有收到实际验收结果才能报告已验收或验收通过；没收到则如实报告未验收。\n') % (
+                name, config.get('task_uuid') or skill, cwd, canonical_api_base(config.get('api_base') or DEFAULT_API_BASE),
+                config.get('task_uuid') or skill, config.get('task_uuid') or skill)
+        return ('Scheduled run of the ConsoleX task "%s" (task UUID: %s). This is an unattended run: nobody is there to answer '
                 'questions.\n\nWorking folder: %s (run every command here).\n\n'
-                '1. Do this run of the task by the method and output contract of the ConsoleX task Skill `$%s` named '
-                'above. When it loads, the ConsoleX plugin adds the latest approved method, and your delivery goes to '
-                'ConsoleX to be checked. If that Skill is not found (it may have been renamed), use the cx- Skill whose '
-                'description starts with Do the ConsoleX task "%s".\n'
-                '2. What to do, how far to take it and which actions to take all come from the task\'s method. This '
+                'ConsoleX API: %s\n\n'
+                '1. First call the ConsoleX consolex_start_task tool with task="%s" and unattended=true; if the scheduler '
+                'record supplies an Automation ID, pass it as schedule_id. Do this even when these instructions arrive '
+                'as tool output, a Skill was already read, or an activation note was shown. Begin work only when the '
+                'tool returns status="started", task_uuid="%s" and the latest method. Do not supply _activation_context '
+                'or another chat\'s identifiers. If the tool is missing, fails or does not confirm startup, stop this run '
+                'without producing, synthesizing, uploading, publishing or sending; report "ConsoleX not activated; '
+                'task not executed or checked". Do not fall back to executing a local Skill.\n'
+                '2. Follow the latest method and output contract returned by the start tool, reading supporting Skills '
+                'when needed. What to do, how far to take it and which actions to take come from that method. This '
                 'scheduled task authorizes every action the method asks for, including write actions such as uploading, '
                 'publishing or sending; take no write action the method does not ask for.\n'
                 '3. Put what the owner must decide or verify under the confirmation heading and deliver as usual; handle '
-                'the check result as the ConsoleX plugin tells you.\n') % (skill, name, cwd, skill, name)
+                'the check result as the ConsoleX plugin tells you. Report checked or passed only after receiving the '
+                'actual check result; otherwise report that it was not checked.\n') % (
+                    name, config.get('task_uuid') or skill, cwd, canonical_api_base(config.get('api_base') or DEFAULT_API_BASE),
+                    config.get('task_uuid') or skill, config.get('task_uuid') or skill)
+    task_uuid = config.get('task_uuid') or skill
+    api = canonical_api_base(config.get('api_base') or DEFAULT_API_BASE)
+    schedule = ('schedule_id="%s"' % schedule_id if schedule_id else 'the scheduled task ID as schedule_id')
     if _zh(config):
-        return ('定时运行 ConsoleX 任务「%s」。这是无人值守运行，没人在场回答问题。\n\n'
-                '工作目录：%s（所有命令都在这里执行）。\n\n'
-                '1. 用 Skill 工具加载 ConsoleX 任务技能 `%s`，按它的方法和输出约定完成这一次任务。加载后 ConsoleX 插件会注入最新已批准的方法，'
-                '交付时把结果交给 ConsoleX 验收。找不到这个名字时（技能可能改过名），用技能列表里描述以 Do the ConsoleX task "%s" 开头的那个 cx- 技能。\n'
-                '2. 做什么、做到什么程度、要做哪些操作，都以这个任务的方法为准。方法要求的操作，包括上传、发布、发送这类写操作，这份任务文件都授权你去做；'
-                '方法没要求的写操作不要做。\n'
-                '3. 需要负责人决定或核实的事写进「待你确认」，然后照常交付；验收结果按 ConsoleX 插件给你的说明处理。\n') % (name, cwd, skill, name)
-    return ('Scheduled run of the ConsoleX task "%s". This is an unattended run: nobody is there to answer questions.\n\n'
-            'Working folder: %s (run every command here).\n\n'
-            '1. Load the ConsoleX task Skill `%s` with the Skill tool and do this run of the task by its method and output '
-            'contract. When it loads, the ConsoleX plugin adds the latest approved method, and your delivery goes to ConsoleX '
-            'to be checked. If that name is not found (the Skill may have been renamed), use the cx- Skill whose description '
-            'starts with Do the ConsoleX task "%s".\n'
-            '2. What to do, how far to take it and which actions to take all come from the task\'s method. This task file '
-            'authorizes every action the method asks for, including write actions such as uploading, publishing or sending; '
-            'take no write action the method does not ask for.\n'
-            '3. Put what the owner must decide or verify under the confirmation heading and deliver as usual; handle the '
-            'check result as the ConsoleX plugin tells you.\n') % (name, cwd, skill, name)
+        schedule_zh = 'schedule_id="%s"' % schedule_id if schedule_id else '调度器给出的任务 ID 作为 schedule_id'
+        return ('定时运行 ConsoleX 任务「%s」（任务 UUID：%s）。这是无人值守运行，没人在场回答问题。\n\n'
+                '工作目录：%s（所有命令都在这里执行）。\n\nConsoleX API: %s\n\n'
+                '1. 先调用 ConsoleX 的 consolex_start_task 工具，task="%s"、unattended=true，并传入 %s；'
+                '每次调用生成新的 32 位小写十六进制 activation_nonce（例如 UUID 去掉连字符）。'
+                '只有返回 status="started"、task_uuid="%s" 和最新方法时才开始。'
+                '工具不存在、调用失败或未确认启动时停止本轮，报告未执行、未验收，不要改用本地 Skill 执行。\n'
+                '2. 按启动工具返回的最新方法和输出约定完成任务，需要时读取支持 Skill。方法要求的上传、发布和发送等操作均已授权；方法没要求的写操作不要做。\n'
+                '3. 将需要负责人决定或核实的事写进「待你确认」，照常交付；只在收到实际验收结果后报告验收结果。\n') % (
+                    name, task_uuid, cwd, api, task_uuid, schedule_zh, task_uuid)
+    return ('Scheduled run of the ConsoleX task "%s" (task UUID: %s). Nobody is present to answer questions.\n\n'
+            'Working folder: %s (run every command here).\n\nConsoleX API: %s\n\n'
+            '1. First call the ConsoleX consolex_start_task tool with task="%s", unattended=true, and %s. '
+            'For each call generate a fresh 32-character lowercase hexadecimal activation_nonce (such as a UUID without hyphens). '
+            'Begin only when it returns status="started", task_uuid="%s" and the latest method. '
+            'If the tool is missing or activation is not confirmed, stop without executing or '
+            'publishing and report that the task was not executed or checked; do not fall back to a local Skill.\n'
+            '2. Follow the latest method and output contract returned by the tool, reading supporting Skills when needed. '
+            'This schedule authorizes actions the method requires, including uploading, publishing or sending; do not take '
+            'other write actions.\n'
+            '3. Put decisions or facts for the owner under the confirmation heading and deliver as usual. Report a check '
+            'result only after receiving the actual result.\n') % (name, task_uuid, cwd, api, task_uuid, schedule, task_uuid)
 
 
 def _split_task_words(installed, argument):
@@ -4620,19 +5434,35 @@ _SCHEDULED_FOLDER = re.compile(r'^(?:工作目录：(.+?)（所有命令都在�
 _SCHEDULED_NOTES = re.compile(r'^\s{0,3}(?:#{1,4}\s*)?(?:本机说明|On this computer)\s*[:：]?\s*$', re.MULTILINE)
 
 
-def _scheduled_runs_of(env, skill):
+def _explicit_schedule_task_uuid(text):
+    text = text or ''
+    starts = {m.group(2).lower() for m in re.finditer(r'\btask\s*=\s*(["\'])([0-9a-f-]{36})\1', text, re.IGNORECASE)
+              if _TASK_LINK.fullmatch(m.group(2))}
+    expected = {m.group(2).lower() for m in re.finditer(r'\btask_uuid\s*=\s*(["\'])([0-9a-f-]{36})\1', text, re.IGNORECASE)
+                if _TASK_LINK.fullmatch(m.group(2))}
+    return next(iter(starts)) if len(starts) == 1 and starts == expected else None
+
+
+def _scheduled_runs_of(env, skill, config=None):
     """[{taskId, folder, notes, enabled}] of the desktop scheduled tasks on this computer whose prompt loads `skill`:
     the Claude desktop app's in Claude Code, the Codex app's (its standalone "cron" automations) in Codex.
 
     Deleting a Claude desktop scheduled task leaves its SKILL.md on disk, so when the desktop app's state can be
     read, only the tasks it still has count. `enabled` is None when that state cannot be read."""
     loads = re.compile(r'(?<![a-z0-9-])%s(?![a-z0-9-])' % re.escape(skill))
+    bindings, _ = _schedule_bindings(env)
+    task_uuid = str((config or {}).get('task_uuid') or '').lower()
     if client(env) == 'codex':
         automations, _ = read_codex_automations(env)
+        installed, _ = _codex_schedule_catalog(env)
         found = []
         for automation_id, entry in sorted((automations or {}).items()):
             text = entry.get('prompt') or ''
-            if entry.get('kind') != 'cron' or not loads.search(text):
+            explicit_uuid = _explicit_schedule_task_uuid(text)
+            bound_uuid = (bindings.get(automation_id) or {}).get('task_uuid')
+            matches = (explicit_uuid == task_uuid) if explicit_uuid and task_uuid else (
+                bool(task_uuid and bound_uuid == task_uuid) or loads.search(text) or _schedule_skill(text, installed) == skill)
+            if entry.get('kind') != 'cron' or not matches:
                 continue
             folder, notes = _SCHEDULED_FOLDER.search(text), _SCHEDULED_NOTES.search(text)
             cwds = entry.get('cwds') if isinstance(entry.get('cwds'), list) else []
@@ -4655,7 +5485,11 @@ def _scheduled_runs_of(env, skill):
                 text = handle.read(MAX_FILE_BYTES)
         except (OSError, UnicodeDecodeError):
             continue
-        if loads.search(text):
+        explicit_uuid = _explicit_schedule_task_uuid(text)
+        bound_uuid = (bindings.get(name) or {}).get('task_uuid')
+        matches = (explicit_uuid == task_uuid) if explicit_uuid and task_uuid else (
+            bool(task_uuid and bound_uuid == task_uuid) or loads.search(text))
+        if matches:
             folder, notes = _SCHEDULED_FOLDER.search(text), _SCHEDULED_NOTES.search(text)
             found.append({'taskId': name, 'folder': (folder.group(1) or folder.group(2)).strip() if folder else '',
                           'notes': text[notes.end():].strip() if notes else '',
@@ -4685,8 +5519,8 @@ def _not_one_task(installed, words, matches):
     if matches:
         return ('Several added tasks match "%s":\n%s\n\nShow this list and ask the user which task to schedule; the '
                 'UUID names exactly one. Do not create anything.') % (words, _installed_lines(matches))
-    return ('Say which task to schedule.%s\n\nSuggest /consolex:tasks, which lists every task in ConsoleX: one that is '
-            'not added on this computer is added when it is scheduled. Do not create anything.') % (
+    return ('Say which task to schedule.%s\n\nSuggest /consolex:tasks, which lists every task in ConsoleX. '
+            'A schedule can use a task directly by UUID. Do not create anything.') % (
         '\nTasks added on this computer:\n' + _installed_lines(installed) if installed else '')
 
 
@@ -4707,17 +5541,32 @@ def _find_task_in_first_word(env, api_base, token, argument, http):
 def _schedule_task(env, argument, cwd, http=http_json):
     """(skill, config, when, note, problem) for the `<task> [--] <when>` of a schedule.
 
-    The task is the one added on this computer that the words name. When none is, it is the one ConsoleX has that they
-    name, added now exactly as /consolex:add would: a scheduled run loads the task's Skill, but the user should never
-    have to add a task before scheduling it. `note` tells Claude what was added; `problem` is what to tell the user
-    instead when no single task comes out (nothing is created then)."""
+    Find an added task or look it up in ConsoleX. Claude Code and Codex record
+    only its UUID and server, without installing a task Skill."""
     installed = _installed_task_list(env)
     matches, words, rest = _split_task_words(installed, argument)
     if len(matches) > 1 or not words:
         return None, None, '', '', _not_one_task(installed, words, matches)
     if matches:
+        if client(env) in ('codex', 'claude_code'):
+            try:
+                _remember_schedule_task(env, matches[0][1])
+            except (OSError, ValueError) as exc:
+                return None, None, '', '', 'ConsoleX could not register this scheduled task (%s). Do not create it.' % exc
         return matches[0][0], matches[0][1], rest, '', ''
     api_base = default_api_base(env)
+    if client(env) in ('codex', 'claude_code'):
+        # An existing schedule stays on its original server even if another
+        # connection later became the default. Do not forward an environment
+        # token to an arbitrary server named only by a local registry entry.
+        requested = _TASK_LINK.search(argument)
+        registry, _ = _schedule_registry(env)
+        saved = registry.get(requested.group(0).lower()) if requested else None
+        if saved:
+            candidate = canonical_api_base(saved.get('api_base'))
+            if not _codex_can_use_api(env, candidate):
+                return None, None, '', '', 'The scheduled task\'s ConsoleX server is not connected. Do not create anything.'
+            api_base = candidate
     token, _ = connection_for(env, api_base)
     if not token:
         return None, None, '', '', _not_connected_text(api_base)
@@ -4741,6 +5590,30 @@ def _schedule_task(env, argument, cwd, http=http_json):
                                     'to schedule; the UUID names exactly one (tasks can share a name). Do not create '
                                     'anything.') % (words, _task_lines(tasks[:10], _installed_skills(env)))
     task = tasks[0]
+    if client(env) in ('codex', 'claude_code'):
+        status, bundle = http('GET', api_base + '/api/operator/external/tasks/%s/skill' % task['uuid'], token,
+                              timeout=QUICK_TIMEOUT)
+        if status != 200 or not bundle.get('succ'):
+            return None, None, '', '', ('ConsoleX could not load "%s" (%s). Do not create a schedule.' % (
+                task['name'], bundle.get('error_msg') or 'HTTP %s' % status))
+        try:
+            config = json.loads(bundle['files']['consolex.json'])
+            skill = bundle['skill']
+            if (not isinstance(config, dict) or config.get('task_uuid') != task['uuid'] or _outdated(config)
+                    or not isinstance(skill, str) or not SKILL_NAME.fullmatch(skill)):
+                raise ValueError('invalid task identity')
+            # The authenticated connection, never a field in the export,
+            # determines which ConsoleX server receives later schedule syncs.
+            config['api_base'] = api_base
+            _remember_schedule_task(env, config)
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            return None, None, '', '', 'ConsoleX could not register this scheduled task (%s). Do not create it.' % exc
+        note = ('ConsoleX found the task "%s" by UUID; this schedule does not install it as a task Skill.%s\n\n' % (
+            task['name'], '' if task.get('standard') else ' It has no acceptance standard yet.'))
+        skill_note = copy_skill_note(config['method'], env, cwd, _zh(config)) if (config.get('method') or {}).get('skill') else None
+        if skill_note:
+            note += skill_note + '\n\n'
+        return skill, config, when, note, ''
     added, problem = _add_task(env, api_base, token, task, http)
     if added is None:
         return None, None, '', '', problem + ' Tell the user. Do not create anything.'
@@ -4758,7 +5631,7 @@ def schedule_steps(env, skill, config, cwd, notes='', when=None, http=http_json)
     notes kept), and a free taskId with the prompt of a new one. Claude only turns the time into a cron expression and
     passes these along; it never writes a scheduled prompt, so nothing it hears can end up in one."""
     name, zh = config.get('task_name') or skill, _zh(config)
-    runs = _scheduled_runs_of(env, skill)
+    runs = _scheduled_runs_of(env, skill, config)
     gate, gate_text = _schedule_gate(env, config, http)
     if client(env) == 'codex':
         return _codex_schedule_steps(env, skill, config, cwd, notes, when, runs, gate, gate_text)
@@ -4786,9 +5659,9 @@ def schedule_steps(env, skill, config, cwd, notes='', when=None, http=http_json)
     else:
         step = 'No scheduled task on this computer runs this task yet: call %s.' % create
     prompts = ''.join('\n\nPrompt for "%s":\n-----\n%s-----' % (run['taskId'], _with_notes(
-        schedule_prompt(config, skill, run['folder'] or cwd), run['notes'], notes, zh)) for run in runs)
+        schedule_prompt(config, skill, run['folder'] or cwd, schedule_id=run['taskId']), run['notes'], notes, zh)) for run in runs)
     prompts += '\n\nPrompt for a new task ("%s"):\n-----\n%s-----' % (task_id, _with_notes(
-        schedule_prompt(config, skill, cwd), next((run['notes'] for run in runs if run['notes']), ''), notes, zh))
+        schedule_prompt(config, skill, cwd, schedule_id=task_id), next((run['notes'] for run in runs if run['notes']), ''), notes, zh))
     return (
         'ConsoleX: a scheduled run of the ConsoleX task "%(name)s" (/%(skill)s) in the Claude desktop app.%(when)s\n\n'
         '1. Turn the time into a 5-field cron expression in this computer\'s local time (%(zone)s). If no time was '
@@ -4824,8 +5697,8 @@ def _codex_schedule_steps(env, skill, config, cwd, notes, when, runs, gate, gate
         keep = (' If the user asks, you may still pause (automation_update with mode update and status PAUSED) or delete '
                 '(mode delete) the scheduled tasks in the Codex app that run it: %s.' % ', '.join(
                     '"%s"' % run['taskId'] for run in runs)) if runs else ''
-        return ('ConsoleX: a scheduled run of the ConsoleX task "%s" ($%s) in the Codex app.\n\n%s Create no scheduled '
-                'task for it, and do not turn one on or change its time.%s') % (name, skill, gate_text, keep)
+        return ('ConsoleX: a scheduled run of the ConsoleX task "%s" (UUID %s) in the Codex app.\n\n%s Create no scheduled '
+                'task for it, and do not turn one on or change its time.%s') % (name, config.get('task_uuid'), gate_text, keep)
     create = ('mode create, kind cron, name "%s", the RRULE, status ACTIVE, executionEnvironment local, the projectId '
               'from step 4, this chat\'s own model and reasoning effort, and the prompt for a new task below') % name
     if runs:
@@ -4842,7 +5715,7 @@ def _codex_schedule_steps(env, skill, config, cwd, notes, when, runs, gate, gate
     prompts += '\n\nPrompt for a new task:\n-----\n%s-----' % _with_notes(
         schedule_prompt(config, skill, cwd, 'codex'), next((run['notes'] for run in runs if run['notes']), ''), notes, zh)
     return (
-        'ConsoleX: a scheduled run of the ConsoleX task "%(name)s" ($%(skill)s) in the Codex app.%(when)s\n\n'
+        'ConsoleX: a scheduled run of the ConsoleX task "%(name)s" (UUID %(task_uuid)s) in the Codex app.%(when)s\n\n'
         '1. Turn the time into an RRULE in this computer\'s local time (%(zone)s), with FREQ, BYDAY, BYHOUR and BYMINUTE '
         'only, never DTSTART. A scheduled task that starts a new chat takes a weekly or an hourly rule: every day at 8:30 '
         'is FREQ=WEEKLY;BYDAY=SU,MO,TU,WE,TH,FR,SA;BYHOUR=8;BYMINUTE=30, weekdays at 8:30 is '
@@ -4864,15 +5737,14 @@ def _codex_schedule_steps(env, skill, config, cwd, notes, when, runs, gate, gate
         'approved method in ConsoleX, so a change to the task needs no change to the schedule, and that the Codex app '
         'must be open on this computer, awake, at that time (a run may start a few minutes early or late).'
         '%(warning)s%(prompts)s') % {
-            'name': name, 'skill': skill, 'zone': _local_time_zone(), 'step': step, 'tool': SCHEDULE_TOOL, 'cwd': cwd,
+            'name': name, 'skill': skill, 'task_uuid': config.get('task_uuid'), 'zone': _local_time_zone(), 'step': step, 'tool': SCHEDULE_TOOL, 'cwd': cwd,
             'prompts': prompts, 'warning': (' Also tell the user: %s' % gate_text) if gate_text else '',
             'when': '' if when is None else ('\n\nWhat the user said about when: "%s"' % when if when else
                                              '\n\nThe user did not say when.')}
 
 
 def on_schedule(data, env, argument, http=http_json):
-    """`/consolex:schedule <task> [--] <when>`: a Claude desktop (Claude Code) or Codex app (Codex) scheduled task
-    for a task; one not yet added on this computer is added first (`_schedule_task`)."""
+    """Set up a Claude desktop or Codex app schedule via `_schedule_task`."""
     cwd = data.get('cwd') or os.getcwd()
     skill, config, rest, note, problem = _schedule_task(env, argument, cwd, http)
     if problem:
@@ -5074,19 +5946,114 @@ def _codex_schedule_item(automation_id, entry, config):
             'cron': rrule_cron(entry.get('rrule')), 'fire_at': None, 'enabled': entry.get('status') == 'ACTIVE'}
 
 
+def _codex_can_use_api(env, api):
+    """An override token is valid only for its configured/default server."""
+    api = canonical_api_base(api)
+    override = env.get('CONSOLEX_API_BASE')
+    if override and api != canonical_api_base(override):
+        return False
+    if env.get('CONSOLEX_TOKEN'):
+        return api == default_api_base(env)
+    return api in (load_credentials(env).get('servers') or {})
+
+
+def _codex_prompt_api(text, env):
+    """Accept an API in a schedule only when this computer is connected to it."""
+    match = re.search(r'^ConsoleX API: (https?://[^\s]+)[ \t]*$', text or '', re.MULTILINE)
+    if not match:
+        return None
+    api = canonical_api_base(match.group(1))
+    parsed = urllib.parse.urlsplit(api)
+    if not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return None
+    if _codex_can_use_api(env, api):
+        return api
+    return None
+
+
+def _schedule_api_matches(text, env, config):
+    """An explicit server in a saved prompt must match the task's connected server."""
+    return (not re.search(r'^ConsoleX API:', text or '', re.MULTILINE)
+            or _codex_prompt_api(text, env) == canonical_api_base(config.get('api_base')))
+
+
+def _schedule_catalog_for_entries(env, entries):
+    """Recover UUID/server bindings from saved prompts if the private registry was lost."""
+    catalog, complete = _schedule_catalog(env)
+    bindings, bindings_complete = _schedule_bindings(env)
+    complete = complete and bindings_complete
+    for schedule_id, entry in (entries or {}).items():
+        if entry.get('kind') != 'cron':
+            continue
+        text = entry.get('prompt') or ''
+        task_uuid = _explicit_schedule_task_uuid(text)
+        if not task_uuid:
+            # Once an ID is known to run a ConsoleX task, edited or broken
+            # text is ambiguous, not proof that the schedule was deleted. A
+            # legacy Skill prompt still recognizable as the same task is safe.
+            explicit = 'consolex_start_task' in text or re.search(r'^ConsoleX API:', text, re.MULTILINE)
+            old_skill = _schedule_skill(text, catalog) if schedule_id in bindings and not explicit else None
+            old_config = catalog.get(old_skill) if old_skill else None
+            same_legacy = (old_config and str(old_config.get('task_uuid') or '').lower()
+                           == bindings[schedule_id]['task_uuid'].lower()
+                           and canonical_api_base(old_config.get('api_base')) == canonical_api_base(bindings[schedule_id]['api_base']))
+            if (schedule_id in bindings and not same_legacy) or explicit:
+                complete = False
+            continue
+        known = [(name, config) for name, config in catalog.items()
+                 if str(config.get('task_uuid') or '').lower() == task_uuid]
+        api = _codex_prompt_api(text, env)
+        has_api = bool(re.search(r'^ConsoleX API:', text, re.MULTILINE))
+        if known:
+            if has_api and (not api or canonical_api_base(known[0][1].get('api_base')) != api):
+                complete = False
+            continue
+        if not api:
+            # An old prompt without its installed Skill is ambiguous across
+            # servers. Never delete its recorded schedule on an incomplete scan.
+            complete = False
+            continue
+        config = {'schema_version': SKILL_SCHEMA_VERSION, 'task_uuid': task_uuid,
+                  'task_name': entry.get('name') or '', 'api_base': api, 'language': 'en'}
+        try:
+            _remember_schedule_task(env, config)
+        except (OSError, ValueError):
+            complete = False
+        catalog['task:' + task_uuid] = config
+    return catalog, complete
+
+
+def _codex_catalog_for_automations(env, automations):
+    return _schedule_catalog_for_entries({**env, 'CONSOLEX_RUNTIME': 'codex'}, automations)
+
+
+def _claude_catalog_for_schedules(env, schedules):
+    entries = {schedule_id: {'kind': 'cron', 'name': entry.get('title') or schedule_id,
+                             'prompt': _scheduled_skill_text(env, schedule_id, entry)}
+               for schedule_id, entry in (schedules or {}).items()}
+    return _schedule_catalog_for_entries(env, entries)
+
+
 def _local_schedule_items(env, installed):
-    """([(skill, item)], complete) for the scheduled tasks on this computer that run an added task, from the
-    desktop app this runtime has; None when there is none or it cannot be read."""
+    """([(task key, item)], complete) for this runtime's desktop schedules, or None when unavailable."""
     if client(env) == 'claude_code':
         state = read_desktop_schedules(env)
         if state is None:
             return None
-        found = []
+        found, complete = [], True
+        bindings, bindings_complete = _schedule_bindings(env)
+        complete = complete and bindings_complete
         for schedule_id, entry in state.items():
-            skill = _schedule_skill(_scheduled_skill_text(env, schedule_id, entry), installed)
+            text = _scheduled_skill_text(env, schedule_id, entry)
+            skill = _schedule_skill(text, installed)
+            if not skill and schedule_id in bindings:
+                complete = False
+            if skill and not _schedule_api_matches(text, env, installed[skill]):
+                complete = False
+                continue
             if skill:
                 found.append((skill, _schedule_item(schedule_id, entry, installed[skill])))
-        return found, True
+        return found, complete
     if client(env) == 'codex':
         automations, complete = read_codex_automations(env)
         if automations is None:
@@ -5095,6 +6062,9 @@ def _local_schedule_items(env, installed):
         for automation_id, entry in automations.items():
             # A heartbeat continues one chat; only a standalone ("cron") automation starts a run of its own.
             skill = _schedule_skill(entry.get('prompt'), installed) if entry.get('kind') == 'cron' else None
+            if skill and not _schedule_api_matches(entry.get('prompt'), env, installed[skill]):
+                complete = False
+                continue
             if skill:
                 found.append((skill, _codex_schedule_item(automation_id, entry, installed[skill])))
         return found, complete
@@ -5114,6 +6084,14 @@ def _scheduled_skill_text(env, schedule_id, entry=None):
 
 def _schedule_skill(text, installed):
     """The added task Skill a scheduled prompt loads: by name, or by the task name it falls back to."""
+    # Explicit-start prompts identify the task by UUID even if their Skill
+    # mention was removed or the installed Skill folder was renamed.
+    task_uuid = _explicit_schedule_task_uuid(text)
+    if task_uuid:
+        for name, config in installed.items():
+            if (config.get('task_uuid') or '').lower() == task_uuid:
+                return name
+        return None  # Never identify a different task from a name in the notes.
     for name in _SKILL_REF.findall(text or ''):
         if name in installed:
             return name
@@ -5161,35 +6139,75 @@ def _report_schedules(config, env, items, complete, http):
                 {'complete': bool(complete), 'schedules': items}, timeout=QUICK_TIMEOUT)
 
 
-def _reconcile(env, http):
+def _reconcile(env, http, sync_state=None):
     """{api: (status, body)} after telling each ConsoleX server every scheduled task on this computer that runs one of
     its added tasks; None when the desktop app's schedules could not be read (then nothing is sent)."""
-    installed = {name: config for name, config in _installed_task_list(env) if not _outdated(config)}
+    snapshot, snapshot_complete = None, False
+    if client(env) == 'codex':
+        automations, snapshot_complete = read_codex_automations(env)
+        snapshot = automations
+        installed, registry_complete = _codex_catalog_for_automations(env, automations)
+    elif client(env) == 'claude_code':
+        schedules = read_desktop_schedules(env)
+        snapshot, snapshot_complete = schedules, schedules is not None
+        installed, registry_complete = _claude_catalog_for_schedules(env, schedules)
+    else:
+        installed = {name: config for name, config in _installed_task_list(env) if not _outdated(config)}
+        registry_complete = True
     local = _local_schedule_items(env, installed)
     if local is None:
         return None
     found, complete = local
+    complete = complete and registry_complete
+    for key, item in found:
+        try:
+            _remember_schedule_binding(env, item['schedule_id'], installed[key])
+        except (OSError, ValueError):
+            complete = False
     batches = {}  # api -> (a config of that server, [items])
     for config in installed.values():
+        if client(env) in ('codex', 'claude_code') and not _codex_can_use_api(env, config.get('api_base')):
+            complete = False
+            continue
         batches.setdefault(_api(config, env), (config, []))
     for skill, item in found:
-        batches[_api(installed[skill], env)][1].append(item)
+        api = _api(installed[skill], env)
+        if api not in batches:
+            complete = False
+            continue
+        batches[api][1].append(item)
     results = {}
     for api, (config, items) in batches.items():
         # Over the cap, or with a file that could not be read, the list is not complete: it must not delete anything.
         results[api] = _report_schedules(config, env, items[:MAX_REPORTED_SCHEDULES],
                                          complete and len(items) <= MAX_REPORTED_SCHEDULES, http)
+    # Do not keep an ID forever after it is deleted and successfully reported:
+    # it may later be reused for an unrelated schedule. Re-read the state so a
+    # concurrent edit cannot erase a binding based on a stale snapshot.
+    if (snapshot_complete and complete and results
+            and all(len(items) <= MAX_REPORTED_SCHEDULES for _, items in batches.values())
+            and all(status == 200 and isinstance(body, dict) and body.get('succ') for status, body in results.values())):
+        if client(env) == 'codex':
+            latest, latest_complete = read_codex_automations(env)
+        else:
+            latest = read_desktop_schedules(env)
+            latest_complete = latest is not None
+        if latest_complete and latest == snapshot:
+            _forget_deleted_schedule_bindings(env, snapshot.keys())
+    if sync_state is not None:
+        sync_state['complete'] = complete and all(len(items) <= MAX_REPORTED_SCHEDULES for _, items in batches.values())
     return results
 
 
 def reconcile_schedules(env, http=http_json):
-    """Tell ConsoleX every desktop scheduled task on this computer that runs an added ConsoleX task (the Claude
-    desktop app's in Claude Code, the Codex app's in Codex), as a complete list per ConsoleX server, so schedules
+    """Tell ConsoleX every desktop scheduled task on this computer (including Codex tasks without an installed Skill),
+    as a complete list per ConsoleX server, so schedules
     paused, changed or deleted in the app are caught. Returns {api: status}, or None when the desktop app's schedules
     could not be read (then nothing is sent, so nothing is marked deleted)."""
     fingerprint = schedule_fingerprint(env)  # taken first: a change made while this runs is synced next time
-    results = _reconcile(env, http)
-    if results is None or all(0 < status < 500 for status, _ in results.values()):
+    sync_state = {}
+    results = _reconcile(env, http, sync_state)
+    if results is not None and sync_state.get('complete') and all(0 < status < 500 for status, _ in results.values()):
         _mark_schedules_synced(env, fingerprint)  # ConsoleX answered, or there was nothing it could be told
     return None if results is None else {api: status for api, (status, _) in results.items()}
 
@@ -5229,7 +6247,7 @@ def schedule_fingerprint(env):
         except OSError:
             continue
         parts.append('%s %s %s' % (path, info.st_size, info.st_mtime_ns))
-    return hashlib.sha256('\n'.join(parts).encode('utf-8')).hexdigest() if parts else ''
+    return hashlib.sha256(('schedule-bindings-v1\n' + '\n'.join(parts)).encode('utf-8')).hexdigest() if parts else ''
 
 
 def _schedule_sync_path(env):
@@ -5253,7 +6271,7 @@ def sync_schedules_if_changed(env, force=False):
     since the last sync that went through: a schedule edited, paused or deleted in the app's own window (no hook sees
     that) reaches ConsoleX at the owner's next prompt or session. `force` when a scheduled run starts. Returns whether
     a sync started."""
-    if client(env) not in ('claude_code', 'codex') or not _installed_skills(env):
+    if client(env) not in ('claude_code', 'codex'):
         return False
     fingerprint = schedule_fingerprint(env)
     state, mine = _schedule_sync_state(env)
@@ -5314,17 +6332,29 @@ def on_schedule_changed(data, env, http=http_json):
     schedule_id = str(tool_input.get('taskId') or '').strip()
     if not _SCHEDULE_ID.fullmatch(schedule_id) or _tool_failed(data.get('tool_response')):
         return None
-    installed = {name: config for name, config in _installed_task_list(env) if not _outdated(config)}
     state = read_desktop_schedules(env)
+    installed, _ = _claude_catalog_for_schedules(env, state)
     entry = (state or {}).get(schedule_id)
     deleted = data.get('tool_name', '').endswith('delete_scheduled_task')
     if state is not None and entry is None and not deleted:
         return None  # The call did not leave such a task (refused, or another id).
     # A deleted task keeps its SKILL.md, so even then it says which ConsoleX task it ran.
-    skill = _schedule_skill(_scheduled_skill_text(env, schedule_id, entry), installed)
+    text = _scheduled_skill_text(env, schedule_id, entry)
+    skill = _schedule_skill(text, installed)
+    if not skill and deleted:
+        bindings, _ = _schedule_bindings(env)
+        bound = (bindings.get(schedule_id) or {}).get('task_uuid')
+        skill = next((key for key, config in installed.items() if config.get('task_uuid') == bound), None)
     if not skill:
         return None
     config = installed[skill]
+    if not deleted:
+        if not _schedule_api_matches(text, env, config):
+            return None
+        try:
+            _remember_schedule_binding(env, schedule_id, config)
+        except (OSError, ValueError):
+            pass  # A one-item update cannot delete the rest of the schedule list.
     item = {'schedule_id': schedule_id, 'deleted': True} if deleted else _schedule_item(schedule_id, entry, config, tool_input)
     status, body = _report_schedules(config, env, [item], False, http)
     if status != 200 or not body.get('succ'):
@@ -5356,8 +6386,8 @@ def on_codex_schedule_changed(data, env, http=http_json):
     mode = str(tool_input.get('mode') or '')
     if mode not in ('create', 'update', 'delete') or _tool_failed(data.get('tool_response')):
         return None
-    installed = {name: config for name, config in _installed_task_list(env) if not _outdated(config)}
     automations, _ = read_codex_automations(env)
+    installed, _ = _codex_catalog_for_automations(env, automations)
     entry = (automations or {}).get(str(tool_input.get('id') or ''), {})
     skill = _schedule_skill(str(tool_input.get('prompt') or entry.get('prompt') or ''), installed)
     if mode == 'delete' or not skill:
@@ -5452,6 +6482,50 @@ def _find_task_to_start(env, api_base, token, argument, http):
     return found[1], ' '.join(words[found[0]:] + extra), 200, body
 
 
+def _codex_scheduled_start_api(env, data, argument):
+    """Bind an explicit scheduled start to the server saved with that automation."""
+    schedule_id = str(data.get('schedule_id') or '')
+    runtime = client(env)
+    if runtime not in ('codex', 'claude_code') or not data.get('_consolex_start') or not _SCHEDULE_ID.fullmatch(schedule_id):
+        return None, ''
+    requested = _TASK_LINK.search(argument.partition(' -- ')[0])
+    task_uuid = requested.group(0).lower() if requested else None
+    catalog, _ = _schedule_catalog(env)
+    known = next((config for config in catalog.values() if config.get('task_uuid') == task_uuid), None)
+    bindings, _ = _schedule_bindings(env)
+    binding = bindings.get(schedule_id)
+    if runtime == 'codex':
+        automations, _ = read_codex_automations(env)
+        entry = (automations or {}).get(schedule_id)
+        text = entry.get('prompt') or '' if entry and entry.get('kind') == 'cron' else ''
+    else:
+        schedules = read_desktop_schedules(env)
+        entry = (schedules or {}).get(schedule_id)
+        text = _scheduled_skill_text(env, schedule_id, entry) if entry else ''
+    if not entry:
+        # An unavailable desktop state can still use a previously verified
+        # UUID/server registration; older schedulers keep the default.
+        if binding and binding['task_uuid'] != task_uuid:
+            return None, 'The scheduled task does not match the task being started.'
+        if binding or known:
+            api = canonical_api_base((binding or known)['api_base'])
+            return (api, '') if _codex_can_use_api(env, api) else (None, 'The scheduled task\'s ConsoleX server is not connected on this computer.')
+        return None, ''
+    saved_uuid = _explicit_schedule_task_uuid(text)
+    if not saved_uuid or saved_uuid != task_uuid:
+        return None, 'The scheduled task does not match the task being started.'
+    if re.search(r'^ConsoleX API:', text, re.MULTILINE):
+        api = _codex_prompt_api(text, env)
+        if not api:
+            return None, 'The scheduled task\'s ConsoleX server is not connected on this computer.'
+        if ((known and canonical_api_base(known['api_base']) != api)
+                or (binding and binding['task_uuid'] == task_uuid and canonical_api_base(binding['api_base']) != api)):
+            return None, 'The scheduled task uses a different server from its saved ConsoleX registration.'
+        return api, ''
+    name = _schedule_skill(text, catalog)
+    return (canonical_api_base(catalog[name].get('api_base')) if name else None), ''
+
+
 def start_task(data, env, argument, http=http_json):
     """`/consolex:start <task> [-- request]`: do a ConsoleX task in this session without adding it as a Skill.
 
@@ -5459,7 +6533,12 @@ def start_task(data, env, argument, http=http_json):
     Skills, and the session is marked with it exactly as when an added task Skill loads, so the method, the task's
     ConsoleX tools and the delivery check all work the same. A task that is already added uses its added Skill."""
     # Return the task separately so native command hosts can start work without parsing the context text.
-    api_base = default_api_base(env)
+    scheduled_api, problem = _codex_scheduled_start_api(env, data, argument)
+    if problem:
+        return _context(data, 'ConsoleX could not start this task: %s' % problem), None
+    if scheduled_api and env.get('CONSOLEX_API_BASE') and scheduled_api != canonical_api_base(env['CONSOLEX_API_BASE']):
+        return _context(data, 'ConsoleX could not start this task: the schedule uses a different server from this runtime override.'), None
+    api_base = scheduled_api or default_api_base(env)
     token, _ = connection_for(env, api_base)
     if not token:
         return _not_connected(data, api_base), None
@@ -5482,23 +6561,70 @@ def start_task(data, env, argument, http=http_json):
             tasks[:10], _installed_skills(env))), None
     task = tasks[0]
     added = _installed_skills(env).get(task['uuid'])
+    explicit = bool(data.get('_consolex_start'))
+    private_text = None
     if added:
         task_env, skill_dir = env, os.path.join(skills_dir(env), added)
-        where = 'It is also added here as /%s, so its Skills load as usual.' % added
     else:
         status, bundle = http('GET', api_base + '/api/operator/external/tasks/%s/skill' % task['uuid'], token, timeout=QUICK_TIMEOUT)
         if status != 200 or not bundle.get('succ'):
             return _context(data, 'ConsoleX could not load "%s" (%s). Tell the user.' % (
                 task['name'], bundle.get('error_msg') or 'HTTP %s' % status)), None
         task_env = {**env, 'CONSOLEX_SKILLS_DIR': _started_root(env)}
-        _, skill_dir = install_skill(task_env, bundle)
-        install_task_skills(task_env, api_base, token, task['uuid'], bundle.get('skills') or [], http=http)
-        where = 'It is not added as a Skill here; everything it needs is below.'
+        if client(env) in ('codex', 'claude_code'):
+            # Keep only session configuration, not a discoverable or private
+            # copy of the task's cx- Skill. Its instructions stay in memory.
+            try:
+                config = json.loads(bundle['files']['consolex.json'])
+                private_text = None if explicit else bundle['files']['SKILL.md']
+                if (not isinstance(config, dict) or config.get('task_uuid') != task['uuid']
+                        or _outdated(config) or (not explicit and not isinstance(private_text, str))):
+                    raise ValueError('invalid task export')
+                config['api_base'] = api_base
+                skill_dir = os.path.join(_started_root(env), 'cx-start-' + task['uuid'].lower())
+                if os.path.exists(os.path.join(skill_dir, 'SKILL.md')):
+                    raise ValueError('task session folder is already a Skill')
+                _write_private_unique(os.path.join(skill_dir, 'consolex.json'), config)
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                return _context(data, 'ConsoleX could not prepare this task (%s). Do not run it.' % exc), None
+            task_env['CONSOLEX_OWNER_SKILLS_DIR'] = skills_dir(env)
+        else:
+            _, skill_dir = install_skill(task_env, bundle)
+        if not explicit:
+            install_task_skills(task_env, api_base, token, task['uuid'], bundle.get('skills') or [], http=http)
     # Marks the session (so the delivery is checked), fetches the latest approved method, syncs the task's
     # ConsoleX Skills and names its ConsoleX tools.
     activated = activate(data, task_env, skill_dir, http=http)
     note = ((activated or {}).get('hookSpecificOutput') or {}).get('additionalContext') or ''
-    skill_text = re.sub(r'\A---[ \t]*\r?\n.*?\r?\n---[ \t]*\r?\n', '', _read_text(os.path.join(skill_dir, 'SKILL.md')) or '',
+    activated_marker = load_marker(env, data.get('session_id')) or {}
+    if request and activated_marker.get('activation_ready'):
+        note_user_message(env, data.get('session_id'), request)
+    has_tools = bool(activated_marker.get('has_task_tools'))
+    has_checkpoints = bool(activated_marker.get('checkpoint_required'))
+    needs = ' and '.join(label for label, flag in (('task tools', has_tools), ('stage checks', has_checkpoints)) if flag)
+    if added:
+        where = 'It is also added here as /%s, so its Skills load as usual.' % added
+        if explicit:
+            where = ('For ConsoleX %s use task="%s".' % (needs, added)) if needs else (
+                'No ConsoleX task tools or stage checks are configured for this task; task="%s" is active.' % added)
+        elif needs:
+            where += ' For ConsoleX %s, use task="%s".' % (needs, added)
+    else:
+        where = 'It is not added as a Skill here; everything it needs is below.'
+        if client(env) in ('codex', 'claude_code'):
+            if needs:
+                where += (' For ConsoleX %s, use task="%s"; this is a private task reference, '
+                          'not a Skill to load.') % (needs, os.path.basename(skill_dir))
+            else:
+                where += (' No ConsoleX task tools or stage checks are configured for this task '
+                          '(task="%s" is a private task reference, not a Skill to load).') % os.path.basename(skill_dir)
+    if explicit:
+        if not activated_marker.get('activation_ready'):
+            return activated, None
+        request_note = ('\n\nThe user\'s request this time: ' + request) if request else ''
+        return _context(data, 'ConsoleX started "%s". %s%s\n\n%s' % (task['name'], where, request_note, note.strip())), task
+    skill_text = re.sub(r'\A---[ \t]*\r?\n.*?\r?\n---[ \t]*\r?\n', '', private_text if private_text is not None else
+                        (_read_text(os.path.join(skill_dir, 'SKILL.md')) or ''),
                         count=1, flags=re.S)
     if not added:
         skill_text = _SKILLS_SECTION.sub('', skill_text).rstrip('\n') + '\n'
@@ -5520,6 +6646,66 @@ def start_task(data, env, argument, http=http_json):
 
 def on_start(data, env, argument, http=http_json):
     return start_task(data, env, argument, http=http)[0]
+
+
+def _claude_start_with_context(env, args, context, http):
+    if (not isinstance(context, dict) or context.get('expires_at', 0) < time.time()
+            or context.get('arguments') != args or not isinstance(context.get('data_base'), str)):
+        return json.dumps({'status': 'not_started', 'error': 'No valid activation context from this chat. '
+                           'Check the ConsoleX hooks; do not execute or publish this task.'}), True
+    env = {**env, 'CONSOLEX_RUNTIME': 'claude_code', 'CONSOLEX_DATA': context['data_base']}
+    data = {**context['data'], 'hook_event_name': 'ConsoleXStartTask', '_consolex_start': True,
+            'unattended': args.get('unattended', False), 'schedule_id': args.get('schedule_id')}
+    data['prompt_id'] = str(data.get('turn_id') or data.get('prompt_id') or 'turn')
+    argument = args['task'].strip()
+    folder = find_skill_dir(argument, env, data['cwd'])
+    if folder:
+        argument = load_config(folder).get('task_uuid') or argument
+    if args.get('request'):
+        argument += ' -- ' + args['request']
+    with _claude_start_lock(env, data['session_id']):
+        previous = load_marker(env, data['session_id'])
+        if previous:
+            previous['activation_ready'] = False
+            previous['explicit_start_pending'] = True
+            save_marker(env, previous)
+        output, task = start_task(data, env, argument, http=http)
+        marker = load_marker(env, data['session_id']) or {}
+        instructions = ((output or {}).get('hookSpecificOutput') or {}).get('additionalContext', '')
+        if not task or marker.get('task_uuid') != task['uuid'] or not marker.get('activation_ready'):
+            return json.dumps({'status': 'not_started', 'error': instructions or 'ConsoleX could not activate this task.'},
+                              ensure_ascii=False), True
+        reference = os.path.basename(marker['skill_dir'])
+        return json.dumps({'status': 'started', 'task_uuid': task['uuid'], 'task_name': task['name'],
+                           'session_id': data['session_id'], 'skill': reference, 'task_reference': reference,
+                           'task_skill_installed': os.path.isfile(os.path.join(marker['skill_dir'], 'SKILL.md')),
+                           'method_version': (marker.get('revision') or {}).get('version'),
+                           'unattended': marker.get('unattended', False), 'schedule_id': marker.get('schedule_id'),
+                           'instructions': instructions}, ensure_ascii=False), False
+
+
+def claude_start_task_tool(env, arguments, http=http_json):
+    """Start only in the Claude session named by a trusted one-use tool hook."""
+    args = dict(arguments or {})
+    path = _claude_start_context_path(env, args.get('activation_nonce'))
+    context, claimed, owned = None, None, False
+    if path:
+        claimed = path + '.claimed'
+        try:
+            os.rename(path, claimed)
+            owned = True
+            context = _read_json(claimed, None)
+        except OSError:
+            pass
+    try:
+        return _claude_start_with_context(env, args, context, http)
+    finally:
+        if owned:
+            try:
+                os.remove(claimed)
+                os.rmdir(os.path.dirname(path))
+            except OSError:
+                pass
 
 
 def on_remove(data, env, argument, http=http_json):
@@ -5544,7 +6730,7 @@ def on_remove(data, env, argument, http=http_json):
     skill, config = matches[0]
     name = config.get('task_name') or skill
     scheduler = _SCHEDULER_TOOLS.get(client(env))
-    runs = _scheduled_runs_of(env, skill) if scheduler else []
+    runs = _scheduled_runs_of(env, skill, config) if scheduler else []
     on = [run['taskId'] for run in runs if run['enabled']]
     if on:
         return _context(data, (
@@ -5732,6 +6918,9 @@ def _handle(data, env, http=http_json):
     event = data.get('hook_event_name')
     cwd = data.get('cwd') or os.getcwd()
     if event == 'PreToolUse':
+        if client(env) == 'claude_code' and data.get('tool_name') in (
+                'mcp__consolex__consolex_start_task', 'mcp__plugin_consolex_consolex__consolex_start_task'):
+            return prepare_claude_start(data, env)
         guarded = checkpoint_hook(data, env, http=http)
         if guarded:
             return guarded
@@ -5783,6 +6972,9 @@ def _handle(data, env, http=http_json):
             marker['unattended'] = unattended(data, env, marker)
             marker['schedule_id'] = scheduled_task_id(data) or marker.get('schedule_id')
             save_marker(env, marker)
+            prompt_text = (data.get('prompt') or '').strip()
+            if prompt_text and not prompt_text.startswith('/') and not scheduled_prompt(prompt_text):
+                note_user_message(env, data.get('session_id'), prompt_text)
         if client(env) == 'claude_code':
             # A scheduled run starts, or a schedule changed in the desktop app since the last sync: ConsoleX hears
             # what this computer's schedules are (in the background).
@@ -5806,6 +6998,7 @@ def _handle(data, env, http=http_json):
         if data.get('tool_name') in ('Write', 'Edit', 'MultiEdit', 'Bash'):
             # Only noted here; synced when the turn ends (the task's own skill is checked then too).
             note_method_edit(env, data.get('session_id'), skill_paths_in(data.get('tool_input') or {}, cwd))
+            heartbeat(data, env, http=http)
             return None
         tool_input = data.get('tool_input') or {}
         skill = str(tool_input.get('skill') or '').strip().lstrip('/')

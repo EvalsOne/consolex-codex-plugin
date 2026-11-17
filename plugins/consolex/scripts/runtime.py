@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Codex/DSH adapters around the same ConsoleX client used by Claude Code.
 
-Only normalized runtime events enter here. No dependency on either product's
-private transcript format; the runtimes supply final text and tool results.
+Hooks supply final text and tool evidence. The Codex Steps view also reads the
+active task session’s rollout to place public model responses and tool requests.
 `save` sends this session's journal, which is built from the same events.
 The package builder puts this module and consolex_core.py beside each other.
 """
@@ -30,6 +30,19 @@ COMMAND = re.compile(r'^\s*(?:\$(?:consolex:)?consolex-|/consolex[-: ])(%s)\b\s*
 TASK = re.compile(r'^\s*(?:\$|/)(cx-[a-z0-9-]{1,70})(?![a-z0-9-])')
 # A Skill picked from Codex's menu arrives as a link to its SKILL.md: `[$consolex-tasks](/Users/me/.agents/skills/…)`.
 SKILL_LINK = re.compile(r'\[(\$[A-Za-z0-9][A-Za-z0-9:_-]*)\]\([^)\n]*\)')
+# Only standalone, unambiguous requests end the whole task automatically. The agent can also
+# acknowledge a more nuanced stop request with STOP_SIGNAL; questions and pauses stay open.
+STOP_REQUEST = re.compile(
+    r'^(?:(?:请|麻烦)\s*)?(?:停止|取消|结束)(?:一下|本次|这次|当前|这个)?(?:的)?'
+    r'(?:任务|执行|运行|制作|生产|工作|节目制作)?(?:吧|了)?[。.!！]?$'
+    r'|^(?:please\s+)?(?:stop|cancel|end)(?:\s+(?:this|the|current))?'
+    r'(?:\s+(?:task|run|execution|work|production|it))?[.!]?$', re.IGNORECASE)
+STOP_SIGNAL = '<!-- consolex:task-stopped -->'
+CONTINUE_REQUEST = re.compile(r'^(?:继续|继续任务|继续执行|继续制作|resume|continue|continue the task)[。.!！]?$',
+                              re.IGNORECASE)
+STOP_GUIDANCE = ('If the owner explicitly cancels this entire ConsoleX task, stop work and append '
+                 '<!-- consolex:task-stopped --> as the last line of your final acknowledgement, '
+                 'without a ConsoleX delivery. Do not use it for a pause, question, or partial change.')
 SPAWN_REFRESH = None  # Tests replace the detached refresher; None starts the real one.
 
 
@@ -48,6 +61,74 @@ def environment(env, runtime):
 
 def _context_text(output):
     return ((output or {}).get('hookSpecificOutput') or {}).get('additionalContext', '')
+
+
+def _with_stop_guidance(data, output):
+    """Give the agent a structured way to report an explicit stop in ordinary language."""
+    if not output:
+        return core._context(data, STOP_GUIDANCE)
+    result = dict(output)
+    hook = dict(result.get('hookSpecificOutput') or {})
+    hook['additionalContext'] = (_context_text(output) + '\n\n' + STOP_GUIDANCE).strip()
+    result['hookSpecificOutput'] = hook
+    return result
+
+
+def _end_session_config(data, env):
+    marker = core.load_marker(env, data.get('session_id'))
+    if not marker:
+        return None, None
+    saved_api = marker.get('task_api_base')
+    if saved_api and env.get('CONSOLEX_API_BASE') and (
+            core.canonical_api_base(env['CONSOLEX_API_BASE']) != core.canonical_api_base(saved_api)):
+        return marker, None
+    _, config = core._session_config(env, data, allow_outdated=True)
+    if (config and config.get('task_uuid') == marker.get('task_uuid') and
+            (not saved_api or core.canonical_api_base(config.get('api_base')) == core.canonical_api_base(saved_api))):
+        return marker, config
+    if marker.get('task_uuid') and saved_api:
+        return marker, {'task_uuid': marker['task_uuid'], 'api_base': saved_api}
+    return marker, None
+
+
+def _finish_stopped_task(data, env, http):
+    """End only this chat's task; keep a retry marker if ConsoleX did not acknowledge it."""
+    marker, config = _end_session_config(data, env)
+    if not marker:
+        return False
+    marker['stop_sync_pending'] = True
+    core.save_marker(env, marker)
+    if config and core.session_event(config, env, data, marker, 'end', http=http):
+        if marker.get('checkpoint_required'):
+            # The owner decides a protected execution separately in ConsoleX. Preserve
+            # its id and any uncertain effects, without reporting unrelated work as live.
+            marker.pop('stop_sync_pending', None)
+            marker['task_stopped'] = True
+            marker['state'] = 'idle'
+            core.save_marker(env, marker)
+        else:
+            core.clear_marker(env, data.get('session_id'))
+        return True
+    marker['state'] = 'idle'
+    core.save_marker(env, marker)
+    return False
+
+
+def _record_interruption(data, env, http):
+    """Close an interrupted attempt while retaining its marker for an explicit continuation."""
+    marker, config = _end_session_config(data, env)
+    if not marker:
+        return False
+    marker['host_interrupted'] = True
+    marker['interrupt_sync_pending'] = True
+    marker['state'] = 'idle'
+    core.save_marker(env, marker)
+    acknowledged = bool(config and core.session_event(config, env, data, marker, 'end', http=http))
+    marker['state'] = 'idle'
+    if acknowledged:
+        marker.pop('interrupt_sync_pending', None)
+    core.save_marker(env, marker)
+    return acknowledged
 
 
 def _native_text(text, runtime):
@@ -135,6 +216,101 @@ def _activate_from_tool(data, env, http):
     # not an invocation. Codex task activation comes from the owner's leading
     # $cx-… / picked Skill or $consolex-start, never arbitrary shell/file input.
     return None
+
+
+def _start_context_path(env, token):
+    if not isinstance(token, str) or not re.fullmatch(r'[a-f0-9]{32}', token):
+        return None
+    return os.path.join(os.path.dirname(core._state_dir(env)), 'start-calls', token + '.json')
+
+
+def prepare_start_call(data, env):
+    """Stamp an explicit start with the calling chat, never an agent-supplied session id.
+
+    Codex's MCP process has no chat id. Its trusted PreToolUse hook does, and
+    updatedInput delivers this one-use receipt to the MCP call even when a
+    scheduler supplied the task as tool output rather than a user prompt.
+    """
+    args = dict(data.get('tool_input') or {})
+    args.pop('_activation_context', None)
+    if (not data.get('session_id') or not os.path.isdir(data.get('cwd') or '')
+            or not isinstance(args.get('task'), str) or not args['task'].strip()
+            or set(args) - {'task', 'request', 'unattended', 'schedule_id'}
+            or 'unattended' in args and not isinstance(args['unattended'], bool)
+            or 'request' in args and not isinstance(args['request'], str)
+            or 'schedule_id' in args and not re.fullmatch(r'[A-Za-z0-9._-]{1,128}', str(args['schedule_id']))):
+        return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                'permissionDecisionReason': 'ConsoleX task not started: give task, and use this chat in an existing working folder.'}}
+    token = os.urandom(16).hex()
+    path = _start_context_path(env, token)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    for old in Path(path).parent.glob('*.json'):
+        try:
+            if time.time() - old.stat().st_mtime > 120:
+                old.unlink()
+        except OSError:
+            pass
+    core._write_private(path, {'expires_at': time.time() + 120, 'arguments': args,
+        'data': {key: data[key] for key in ('session_id', 'turn_id', 'prompt_id', 'cwd', 'model') if key in data}})
+    return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow',
+                                   'updatedInput': {**args, '_activation_context': token}}}
+
+
+def start_task_tool(env, arguments, http=core.http_json):
+    """Explicit Codex start. Missing/untrusted hooks and stale methods fail closed."""
+    env = environment(env, 'codex')
+    args = dict(arguments)
+    path = _start_context_path(env, args.pop('_activation_context', None))
+    context = None
+    if path:
+        claimed = path + '.claimed'
+        owned = False
+        try:
+            os.rename(path, claimed)  # only one call can consume this receipt
+            owned = True
+            context = core._read_json(claimed, None)
+        except OSError:
+            pass
+        finally:
+            if owned:
+                try:
+                    os.remove(claimed)
+                except OSError:
+                    pass
+    if (not isinstance(context, dict) or context.get('expires_at', 0) < time.time()
+            or context.get('arguments') != args):
+        return json.dumps({'status': 'not_started', 'error': 'No valid activation context from this chat. '
+            'Restart Codex and review/trust the ConsoleX hooks. Do not execute or publish this task.'}), True
+    data = {**context['data'], 'hook_event_name': 'ConsoleXStartTask', '_consolex_start': True,
+            'unattended': args.get('unattended', False), 'schedule_id': args.get('schedule_id')}
+    data['prompt_id'] = str(data.get('turn_id') or data.get('prompt_id') or 'turn')
+    argument = args['task'].strip()
+    folder = core.find_skill_dir(argument, env, data['cwd'])
+    if folder:
+        argument = core.load_config(folder).get('task_uuid') or argument
+    if args.get('request'):
+        argument += ' -- ' + args['request']
+    with session_lock(env, data['session_id']):
+        previous = core.load_marker(env, data['session_id'])
+        if previous:
+            previous['activation_ready'] = False
+            previous['explicit_start_pending'] = True
+            core.save_marker(env, previous)
+        output, task = core.start_task(data, env, argument, http=http)
+        marker = core.load_marker(env, data['session_id']) or {}
+        instructions = _native_text(_context_text(output), 'codex')
+        if not task or marker.get('task_uuid') != task['uuid'] or not marker.get('activation_ready'):
+            return json.dumps({'status': 'not_started', 'instructions': instructions,
+                'error': 'ConsoleX could not activate this task with its latest method. Do not execute or publish it.'},
+                ensure_ascii=False), True
+        _journal_prompt(env, data, 'ConsoleX task: ' + argument, command=False, synthetic=False)
+        task_reference = os.path.basename(marker['skill_dir'])
+        return json.dumps({'status': 'started', 'task_uuid': task['uuid'], 'task_name': task['name'],
+            'session_id': data['session_id'], 'skill': task_reference, 'task_reference': task_reference,
+            'task_skill_installed': os.path.isfile(os.path.join(marker['skill_dir'], 'SKILL.md')),
+            'method_version': (marker.get('revision') or {}).get('version'),
+            'unattended': marker.get('unattended', False), 'schedule_id': marker.get('schedule_id'),
+            'instructions': instructions}, ensure_ascii=False), False
 
 
 # ---------------------------------------------------------------- session journal (for save)
@@ -262,6 +438,15 @@ def _records(holder):
     return [{k: v for k, v in item.items() if not k.startswith('_')} for item in holder.get('tools', [])]
 
 
+def _delivery_records(marker, runtime):
+    records = _records(marker)
+    if runtime == 'codex':
+        for item, captured in zip(records, marker.get('tools', [])):
+            if captured.get('_id'):
+                item['capture_id'] = captured['_id']
+    return records
+
+
 def _save_inputs(env, data):
     """What `save` sends, from this session's journal (never from another runtime's log)."""
     journal = load_journal(env, data.get('session_id'))
@@ -349,7 +534,7 @@ def task_tool_event(data, env, http=core.http_json):
     if data.get('hook_event_name') == 'ConsoleXSave':
         # Step two of /consolex save: the session with the task's main skill, read from disk.
         text, is_error = core.save_session(env, data.get('save_id'), data.get('skill_path'), data.get('rules'),
-                                           data.get('name'), http=http, result_id=data.get('result_id'))
+                                           data.get('name'), http=http, result_id=data.get('result_id'), acceptance_mode=data.get('acceptance_mode'))
         return {'text': _native_text(text, env['CONSOLEX_RUNTIME']), 'is_error': is_error}
     if data.get('hook_event_name') == 'ConsoleXTaskTools':
         text, is_error = core.task_tools_reply(env, data.get('task'), http=http, cwd=data.get('cwd'))
@@ -365,17 +550,61 @@ def handle(data, env, runtime, http=core.http_json):
     data = dict(data)
     data['prompt_id'] = str(data.get('turn_id') or data.get('prompt_id') or 'turn')
     # Never ask the Claude transcript parser to interpret another runtime's log.
-    data.pop('transcript_path', None)
+    transcript = data.pop('transcript_path', None)
+    if runtime == 'codex':
+        data['_codex_transcript'] = transcript
     event = data.get('hook_event_name')
     if event == 'Stop':
         data['_stop_deadline'] = time.monotonic() + core.STOP_CHECK_BUDGET
     marker = core.load_marker(env, data.get('session_id'))
+    resuming_stopped = False
+    if runtime == 'codex' and marker and marker.get('stop_sync_pending'):
+        # A previous end request may have reached the server despite a timeout. Retry before
+        # accepting another task here, and never send a working heartbeat in between.
+        if _finish_stopped_task(data, env, http):
+            marker = core.load_marker(env, data.get('session_id'))
+        elif event == 'UserPromptSubmit':
+            return core._context(data, 'ConsoleX could not record that the previous task stopped. '
+                                 'It will retry; do not start another ConsoleX task in this chat yet.')
+        else:
+            return None
+    if runtime == 'codex' and marker and marker.get('task_stopped'):
+        if event == 'UserPromptSubmit' and CONTINUE_REQUEST.fullmatch(plain_prompt(str(data.get('prompt') or '')).strip()):
+            marker.pop('task_stopped', None)
+            core.save_marker(env, marker)
+            resuming_stopped = True
+        elif event == 'UserPromptSubmit':
+            return core._context(data, 'The task was stopped. Its stage-check execution is retained on Runs: '
+                                 'review or cancel it there, or say continue to resume it in this chat. '
+                                 'Do not restart the task implicitly.')
+        else:
+            return None
+    if runtime == 'codex' and marker and marker.get('interrupt_sync_pending'):
+        if _record_interruption(data, env, http):
+            marker = core.load_marker(env, data.get('session_id'))
+        elif event == 'UserPromptSubmit':
+            return core._context(data, 'ConsoleX could not record the interrupted attempt. '
+                                 'It will retry; do not start or continue a ConsoleX task in this chat yet.')
+        else:
+            return None
     if event == 'SessionStart':
         core.on_session_start(data, env, spawn=SPAWN_REFRESH, note=False)
         return None
     if event in ('SessionEnd', 'Interrupt'):
         core.SESSION_TIMEOUT = 2
-        core.session_state(data, env, 'end' if event == 'SessionEnd' else 'idle', http=http)
+        if marker:
+            data['tools'] = _delivery_records(marker, runtime)
+            data['tool_notes'] = marker.get('tool_notes', {})
+        if runtime == 'codex' and event == 'Interrupt' and marker:
+            if marker.get('stop_requested'):
+                if _finish_stopped_task(data, env, http) and core.load_marker(env, data.get('session_id')):
+                    return {'systemMessage': 'The task stopped. Review or cancel any stage-check execution on Runs.'}
+            else:
+                # An interrupt ends this attempt, but retains the task marker and stage execution
+                # so an owner can continue in this chat. Late callbacks must not reopen it.
+                _record_interruption(data, env, http)
+        else:
+            core.session_state(data, env, 'end' if event == 'SessionEnd' else 'idle', http=http)
         return None
     if event == 'UserPromptSubmit':
         prompt = plain_prompt(str(data.get('prompt') or '')).strip()
@@ -384,7 +613,11 @@ def handle(data, env, runtime, http=core.http_json):
         tag = (marker or {}).get('continuation_tag')
         synthetic = bool(data.get('synthetic') or tag and tag in prompt)
         if marker:
+            was_interrupted = bool(marker.get('host_interrupted'))
             if not synthetic:
+                if runtime == 'codex':
+                    marker.pop('host_interrupted', None)
+                    marker['stop_requested'] = bool(STOP_REQUEST.fullmatch(prompt))
                 marker.pop('awaiting_owner', None)
                 marker['unattended'] = core.unattended(data, env, marker)
                 marker.pop('review_gate', None)
@@ -401,7 +634,12 @@ def handle(data, env, runtime, http=core.http_json):
                 core.refresh_recovery_preference(marker, config, env, http=http)
                 marker['owner_answered_at'] = time.time()
                 core.save_marker(env, marker)
-            core.heartbeat(data, env, http=http)
+            if not (runtime == 'codex' and was_interrupted and marker.get('stop_requested')):
+                if runtime == 'codex' and (was_interrupted or resuming_stopped):
+                    # Older servers reopen an ended run when `seen` carries activity. Send an
+                    # explicit empty snapshot too, so continuation needs no server upgrade.
+                    data['_force_activity_snapshot'] = True
+                core.heartbeat(data, env, http=http)
         # A Codex app scheduled run: the app puts the automation's name and id above the saved prompt.
         schedule_id, body = core.codex_automation(prompt)
         if runtime == 'codex':
@@ -409,6 +647,8 @@ def handle(data, env, runtime, http=core.http_json):
             # computer's schedules (in the background).
             core.sync_schedules_if_changed(env, force=bool(schedule_id))
         match = COMMAND.match(body)
+        if marker and not synthetic and not schedule_id and not match and body:
+            core.note_user_message(env, data.get('session_id'), body)
         journal_path = _journal_path(env, data.get('session_id'))
         if journal_path and not os.path.exists(journal_path):
             # A session's first prompt: its start, where a runtime has no SessionStart event (refresh is hourly at most).
@@ -417,7 +657,7 @@ def handle(data, env, runtime, http=core.http_json):
         if match:
             if match[1] == 'check' and marker:
                 data['last_assistant_message'] = marker.get('last_assistant_message', '')
-                data['tools'] = _records(marker)
+                data['tools'] = _delivery_records(marker, runtime)
                 data['tool_notes'] = marker.get('tool_notes', {})
             if match[1] == 'save':
                 _save_inputs(env, data)
@@ -441,15 +681,38 @@ def handle(data, env, runtime, http=core.http_json):
         if match:
             folder = core.find_skill_dir(match[1], env, data.get('cwd') or os.getcwd())
             if folder:
-                return adapt(core.activate(data, env, folder, http=http), runtime)
+                # New scheduled prompts always call the explicit start tool.
+                # If the owner edited the prompt in the app it arrives as a
+                # user message, so activating here as well starts the same
+                # task twice and repeats its method in the model context.
+                config = core.load_config(folder)
+                task_uuid = config.get('task_uuid')
+                explicit = ('先调用 ConsoleX 的 consolex_start_task 工具' in body or
+                            'First call the ConsoleX consolex_start_task tool' in body)
+                if (runtime == 'codex' and schedule_id and not marker and task_uuid and explicit and
+                        core._explicit_schedule_task_uuid(body) == str(task_uuid).lower()):
+                    return None
+                output = core.activate(data, env, folder, http=http)
+                if not synthetic and not schedule_id and body:
+                    core.note_user_message(env, data.get('session_id'), body)
+                return adapt(output, runtime)
         # A task added here after the owner saved it in ConsoleX (/consolex:save): said with the next plain prompt,
         # since these runtimes show nothing from a session start.
         guarded = core.checkpoint_hook(data, env, http=http)
         if guarded:
+            if (runtime == 'codex' and marker and not synthetic and guarded.get('decision') != 'block'
+                    and guarded.get('hookSpecificOutput')):
+                guarded = _with_stop_guidance(data, guarded)
             return adapt(guarded, runtime)
         note = core.take_install_note(env, {**data, 'hook_event_name': 'UserPromptSubmit'})
+        if runtime == 'codex' and marker and not synthetic:
+            note = _with_stop_guidance(data, note)
         return adapt(note, runtime) if note else None
+    if runtime == 'codex' and marker and marker.get('host_interrupted'):
+        return None  # A late tool/Stop callback from the interrupted turn is not new work.
     if event == 'PreToolUse':
+        if runtime == 'codex' and data.get('tool_name') == 'mcp__consolex__' + core.START_TASK_TOOL:
+            return prepare_start_call(data, env)
         guarded = core.checkpoint_hook(data, env, http=http)
         if guarded:
             return adapt(guarded, runtime)
@@ -458,6 +721,10 @@ def handle(data, env, runtime, http=core.http_json):
             if event == 'PreToolUse':
                 core.session_state(data, env, 'ask', http=http)
             elif _answer(data.get('tool_response')):
+                answer_text = core._extract_answer_text(data)
+                if answer_text:
+                    core.note_user_message(env, data.get('session_id'), answer_text)
+                    marker = core.load_marker(env, data.get('session_id')) or marker
                 marker.pop('awaiting_owner', None)
                 marker.pop('review_gate', None)
                 marker.pop('continuation_chain', None)
@@ -478,8 +745,23 @@ def handle(data, env, runtime, http=core.http_json):
             _evidence(marker, data)
             core.save_marker(env, marker)
         _journal_tool(env, data)
+        if marker:
+            data['tools'] = _delivery_records(marker, runtime)
+            data['tool_notes'] = marker.get('tool_notes', {})
+            core.heartbeat(data, env, http=http)
         return adapt(output, runtime)
     if event != 'Stop':
+        return None
+    final_text = str(data.get('last_assistant_message') or '')
+    signalled_stop = (core._without_fenced_code(final_text).rstrip().endswith(STOP_SIGNAL)
+                      and not core.parse_delivery(final_text)) if runtime == 'codex' else False
+    if runtime == 'codex' and marker and (marker.get('stop_requested') or signalled_stop):
+        data['tools'] = _delivery_records(marker, runtime)
+        data['tool_notes'] = marker.get('tool_notes', {})
+        if not _finish_stopped_task(data, env, http):
+            return {'systemMessage': 'ConsoleX could not record that this task stopped; it will retry on later activity.'}
+        if core.load_marker(env, data.get('session_id')):
+            return {'systemMessage': 'The task stopped. Review or cancel any stage-check execution on Runs.'}
         return None
     # The turn ends: skills it edited reach ConsoleX now, as one version each (the task's own skill is synced by the
     # check below for a task session).
@@ -506,14 +788,14 @@ def handle(data, env, runtime, http=core.http_json):
     _journal_reply(env, data, report=report)
     if not marker:
         return None
+    if report:
+        core.end_turn(data, env, http=http)
+        return None  # Keep the checked delivery as the reply for a later manual check.
     data['last_assistant_message'] = data.get('last_assistant_message') or ''
     marker['last_assistant_message'] = data['last_assistant_message']
     core.save_marker(env, marker)
-    if report:
-        core.end_turn(data, env, http=http)
-        return None  # One report continuation, never another delivery before a human answer.
     data['stop_hook_active'] = False
-    data['tools'] = _records(marker)
+    data['tools'] = _delivery_records(marker, runtime)
     data['tool_notes'] = marker.get('tool_notes', {})
     # Duplicate Stop events reuse the existing idempotency key, including after
     # network uncertainty. A different delivery or a new human turn gets a new attempt.

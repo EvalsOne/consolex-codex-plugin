@@ -1,14 +1,14 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "consolex",
-  "version": "1.8.7",
+  "version": "1.9.10",
   "description": "Run ConsoleX tasks in Codex and check deliveries in ConsoleX.",
   "author": {
     "name": "ConsoleX"
   },
   "extensions": {
     "com.openai": {
-      "hooks": "./hooks/hooks.json",
+      "hooks": [],
       "interface": {
         "displayName": "ConsoleX",
         "shortDescription": "ConsoleX task delivery checks"

@@ -26,13 +26,63 @@ def _toml_string(value):
     return json.dumps(str(value))  # a JSON string is a valid TOML basic string
 
 
+def remove_managed_mcp(text):
+    """Remove only our table; Codex may insert other tables between our marker comments."""
+    match = MCP_BLOCK.search(text)
+    if not match:
+        return text
+    block = match.group()
+    table = MCP_TABLE.search(block)
+    if not table:
+        raise ValueError('ConsoleX MCP markers do not contain the managed table; nothing changed')
+    # The installed table has no nested tables. Preserve every following table,
+    # even when Codex's TOML editor has moved it inside our marker comments.
+    next_table = re.search(r'^\s*\[', block[table.end():], re.M)
+    tail = block[table.end() + next_table.start():] if next_table else ''
+    tail = tail.replace(MCP_END, '', 1)
+    prefix = block[:table.start()].replace(MCP_BEGIN, '', 1)
+    return text[:match.start()] + prefix + tail + text[match.end():]
+
+
+def _owned_mcp_without_markers(text, script):
+    """Codex's TOML editor may drop comments and split env into its own table.
+
+    Adopt only our existing installation with the exact installer settings;
+    a coincidentally named or customized server remains untouched.
+    """
+    if not script or not (Path(script).parent.parent / '.consolex-owned').is_file():
+        return False
+    try:
+        import tomllib
+        value = tomllib.loads(text).get('mcp_servers', {}).get('consolex')
+    except (ImportError, ValueError):
+        return False
+    return value == {'command': 'python3', 'args': [str(script)], 'env': {'CONSOLEX_RUNTIME': 'codex'},
+                     'startup_timeout_sec': 20, 'tool_timeout_sec': 330, 'default_tools_approval_mode': 'approve'}
+
+
+def _remove_owned_mcp_without_markers(text):
+    # Settings were validated above, so the owned tables contain only scalar
+    # values/args and env. Keep every other section and owner comment verbatim.
+    kept = []
+    for section in re.split(r'(?m)(?=^[ \t]*\[)', text):
+        if MCP_TABLE.match(section):
+            kept.extend(line + '\n' for line in section.splitlines() if line.lstrip().startswith('#')
+                        and line.strip() not in (MCP_BEGIN, MCP_END))
+        else:
+            kept.append(section)
+    return ''.join(kept).replace(MCP_BEGIN, '').replace(MCP_END, '')
+
+
 def mcp_config(text, script):
     """config.toml with the ConsoleX MCP server block replaced (or removed when `script` is None)."""
-    text = MCP_BLOCK.sub('\n', text).rstrip('\n')
+    text = remove_managed_mcp(text).rstrip('\n')
     if script is None:
         return text + '\n' if text else ''
     if MCP_TABLE.search(text):
-        raise ValueError('config.toml already defines an MCP server named consolex; nothing changed')
+        if not _owned_mcp_without_markers(text, script):
+            raise ValueError('config.toml already defines an MCP server named consolex; nothing changed')
+        text = _remove_owned_mcp_without_markers(text).rstrip('\n')
     block = '\n'.join([MCP_BEGIN, '[mcp_servers.consolex]', 'command = "python3"', 'args = [%s]' % _toml_string(script),
                        'env = { CONSOLEX_RUNTIME = "codex" }', 'startup_timeout_sec = 20', 'tool_timeout_sec = 330',
                        # Codex refuses (never prompts) an MCP call that needs approval under "never" (Full access).
@@ -88,8 +138,8 @@ def uninstall(codex_home, skills_dir, data_dir):
         shutil.rmtree(target)
 
 
-def install(codex_home, skills_dir, data_dir):
-    source = Path(__file__).resolve().parent / 'plugins/consolex'
+def install(codex_home, skills_dir, data_dir, *, source=None):
+    source = Path(source).resolve() if source else Path(__file__).resolve().parent / 'plugins/consolex'
     if not (source / 'scripts/consolex_core.py').is_file():
         raise ValueError('Build first: python3 integrations/coding_agents/build.py')
     codex_home, skills_dir, data_dir = map(lambda p: Path(p).expanduser().resolve(), (codex_home, skills_dir, data_dir))
@@ -107,7 +157,7 @@ def install(codex_home, skills_dir, data_dir):
             raise ValueError('Existing hook groups are invalid; nothing changed')
     toml_path = codex_home / 'config.toml'
     toml_text = toml_path.read_text(encoding='utf-8') if toml_path.exists() else ''
-    toml_updated = mcp_config(toml_text, target / 'scripts/consolex_mcp.py')  # refuses before anything is written
+    toml_updated = mcp_config(toml_text, target / 'scripts/consolex_mcp.py')
     # Validate collisions before writing anything. Only replace our own Skills.
     for skill in (source / 'skills').iterdir():
         destination = skills_dir / skill.name
@@ -116,13 +166,14 @@ def install(codex_home, skills_dir, data_dir):
     if target.exists() and not (target / '.consolex-owned').is_file():
         raise ValueError('Refusing to replace an unowned integration directory')
     target.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(source, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     (target / '.consolex-owned').write_text(OWNER)
+    shutil.copytree(source, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     skills_dir.mkdir(parents=True, exist_ok=True)
     for skill in (source / 'skills').iterdir():
         destination = skills_dir / skill.name
-        shutil.copytree(skill, destination, dirs_exist_ok=True)
+        destination.mkdir(parents=True, exist_ok=True)
         (destination / '.consolex-owned').write_text(OWNER)
+        shutil.copytree(skill, destination, dirs_exist_ok=True)
     hooks = json.loads((source / 'hooks/hooks.json').read_text())['hooks']
     installed = existing.setdefault('hooks', {})
     for event, groups in hooks.items():

@@ -4,6 +4,10 @@ Do your [ConsoleX](https://consolex.ai) tasks in Codex and have every delivery c
 
 A ConsoleX task holds a method (how to do the work) and an acceptance standard (what a good result must meet). This integration adds a task to Codex as a `$cx-…` Skill. When Codex hands over the result, ConsoleX checks it against the saved standard when automatic checks are enabled and records the attempt in the task's run history. Codex never sees the acceptance standard, only the method. The checker uses a different model family when available, and discloses when it is not independent. When a check fails or needs review, Codex reports the items for your decision; optional automatic revision can retry failed required output checks.
 
+When a delivery passes its automatic check, the ConsoleX hook puts the receipt and run link in your Codex chat. You can reopen a scheduled chat later to see the result.
+
+To stop a task, tell Codex to stop it in that task's chat. Once the turn ends, the integration reports the undelivered run as interrupted without submitting a delivery. A pause or a question keeps the run open. If the task has stage checks, review or cancel the separate stage execution on Runs; uncertain actions stay available for review. Work already performed outside ConsoleX is not undone.
+
 ## Requirements
 
 - Codex CLI.
@@ -14,17 +18,17 @@ A ConsoleX task holds a method (how to do the work) and an acceptance standard (
 ## Install
 
 ```bash
-git clone https://github.com/EvalsOne/consolex-codex-plugin.git
-python3 consolex-codex-plugin/install.py
+codex plugin marketplace add EvalsOne/consolex-codex-plugin
+codex plugin add consolex@consolex-codex
 ```
 
-Restart Codex, open `/hooks`, review and trust **ConsoleX delivery checks**, then run `$consolex-login`.
+Start a new Codex chat and send a message once to finish setup. ConsoleX installs its user-level hooks, command Skills and local MCP server. Its ConsoleX MCP calls are pre-approved, subject to each task's tool permissions. Start another chat, open `/hooks`, and review and trust **ConsoleX delivery checks**. Then run `$consolex-login` and approve the matching code in your browser. If another ConsoleX address is this computer's default, use `$consolex-login https://api.consolex.ai` to select production.
 
-The installer copies what it needs to `~/.consolex/codex-integration`, so you can delete the clone afterwards. To update, pull (or clone again), run `install.py` again and re-trust the changed hooks in `/hooks`.
+Marketplace setup uses the standard `~/.consolex` and `~/.agents/skills` locations: tested hosts do not forward arbitrary shell overrides to the plugin MCP process. For a custom `CONSOLEX_HOME` or `CONSOLEX_SKILLS_DIR`, use the standalone installer with its path options instead.
 
-Why an installer: Codex CLI 0.162.1 loads plugin Skills but does not run a plugin's hooks, and ConsoleX does its work in hooks. The repository is also a Codex plugin marketplace (`.agents/plugins/marketplace.json`) for hosts that run plugin hooks, but installing from the marketplace alone does nothing on that CLI.
+The first chat prepares the integration because tested Codex CLI versions discover marketplace plugins but do not execute their bundled hooks. If the hooks do not appear in the next chat, check that the plugin is enabled and its setup MCP server started successfully. On updates, run `codex plugin marketplace upgrade consolex-codex`, then start a chat to refresh the installation and review any changed hooks in a new chat. The setup preserves existing unrelated hooks and refuses to replace an unowned Skill, integration folder or MCP server.
 
-To remove it: `python3 install.py --uninstall` (from a clone of this repository). It removes only what the installer added and keeps your ConsoleX sign-in, which other coding agents on this computer may share.
+To uninstall, first run `codex plugin remove consolex@consolex-codex`, then run `python3 ~/.consolex/codex-integration/scripts/marketplace_installer.py --uninstall`. This removes the managed hooks, command Skills and MCP configuration, while keeping the shared ConsoleX sign-in.
 
 ## Use
 
