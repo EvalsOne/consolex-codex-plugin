@@ -189,7 +189,8 @@ class ToolServer:
             runtime = core.client(self.env)
             if runtime == 'claude_code':
                 return GATEWAY_TOOLS + [SCHEDULE_TOOL, SAVE_TOOL, CHECKPOINT_TOOL, CLAUDE_START_TASK_TOOL]
-            return (GATEWAY_TOOLS + ([CODEX_SCHEDULE_TOOL, CHECKPOINT_TOOL, START_TASK_TOOL] if runtime == 'codex' else [])
+            return (GATEWAY_TOOLS + ([CODEX_SCHEDULE_TOOL, CHECKPOINT_TOOL, START_TASK_TOOL] if runtime == 'codex' else
+                       [CHECKPOINT_TOOL, START_TASK_TOOL] if runtime == 'antigravity' else [])
                     + [COMMAND_TOOL, SAVE_TOOL])
         if self.tools is not None:
             return self.tools
@@ -262,11 +263,11 @@ class ToolServer:
         if name == core.START_TASK_TOOL:
             if core.client(self.env) == 'claude_code':
                 return core.claude_start_task_tool(self.env, arguments, http=self.http)
-            if core.client(self.env) == 'codex':
+            if core.client(self.env) in ('codex', 'antigravity'):
                 spec = importlib.util.spec_from_file_location('consolex_runtime', Path(__file__).with_name('runtime.py'))
                 runtime = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(runtime)
-                return runtime.start_task_tool(self.env, arguments, http=self.http)
+                return runtime.start_task_tool(self.env, arguments, http=self.http, runtime=core.client(self.env))
         if name == core.RENAME_SKILL_TOOL:
             new, problem = core.rename_task_skill(self.env, arguments.get('skill'), arguments.get('name'))
             if problem:
