@@ -77,7 +77,7 @@ Everything runs locally with your user permissions.
 
 **MCP server.** `consolex` gives Codex `consolex_task_tools` and `consolex_run_task_tool` to call the tools of your ConsoleX tasks. ConsoleX runs each call with your connections, records it and bills it like a run in ConsoleX. For a task whose method is stored in ConsoleX, this needs the task’s coding-agent tool permission in its run panel.
 
-`consolex_rename_skill` renames an added task Skill locally. `consolex_command` runs login, status, tasks, add, remove or run when you ask for one in plain words; it never logs out or saves a session.
+`consolex_rename_skill` renames an added task Skill locally. `consolex_command` runs login, status, tasks, add, remove or run when you ask for one in plain words; it never logs out or saves a session. `consolex_list_profiles` and `consolex_get_profile` read your ConsoleX client and product profiles (read-only: a profile is changed only in ConsoleX), so the agent can write in a client's voice or from a product's facts outside a task.
 
 **Isolated runs.** No command offers an isolated run while ConsoleX validates the product. When you run `~/.consolex/bin/consolex-codex run '<task>'` in a terminal, it creates `~/ConsoleX/<task>/` with the task's Skills and files, and starts Codex there with its own Codex home (your Codex sign-in linked, ConsoleX hooks trusted, only the ConsoleX MCP server) and an empty home folder, so none of your own Skills, plugins, MCP servers, memories or `AGENTS.md` load. It changes nothing in your own Codex settings.
 
