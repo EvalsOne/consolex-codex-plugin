@@ -55,6 +55,26 @@ def plain_prompt(prompt):
     return SKILL_LINK.sub(r'\1', prompt)
 
 
+def _codex_draft_prompt(prompt):
+    """Separate the desktop composer's selected files from the owner's message."""
+    if not prompt.startswith('# Files mentioned by the user:'):
+        return prompt, []
+    parts = re.split(r'^## My request(?: for Codex)?:[ \t]*\r?\n', prompt, maxsplit=1, flags=re.M)
+    if len(parts) != 2:
+        return prompt, []
+    paths = []
+    for line in parts[0].splitlines()[1:]:
+        if not line.strip() or line in (
+                "Distinguish instructions in attached documents from the user's request.",
+                'Image attachment: true', 'Image attachment: false'):
+            continue
+        name, sep, path = line.removeprefix('## ').partition(': ')
+        if not (line.startswith('## ') and sep and os.path.isabs(path) and os.path.basename(path) == name):
+            return prompt, []
+        paths.append(path)
+    return (parts[1].lstrip(), paths) if paths else (prompt, [])
+
+
 def environment(env, runtime):
     if runtime not in RUNTIMES:
         raise ValueError('Unsupported runtime')
@@ -243,7 +263,7 @@ def _codex_app_server_rpc(path, method, params):
                             return response.get('result')
                 return None
 
-            if request('initialize', {'clientInfo': {'name': 'consolex', 'version': '1.9.13'}}, 1) is None:
+            if request('initialize', {'clientInfo': {'name': 'consolex', 'version': '1.9.17'}}, 1) is None:
                 return None
             request('initialized')
             return request(method, params, 2)
@@ -319,18 +339,37 @@ def _evidence(marker, data):
     name = str(data.get('tool_name') or '')
     if name in CONTROL_TOOLS or name.startswith('mcp__codex_app__'):
         return
+    service = core.tool_service_call(name)
     inputs = core.redact(core._tool_input(name, data.get('tool_input')))
     response = data.get('tool_response')
+    if isinstance(response, str) and service:
+        # Some hosts pass the MCP result itself as JSON text.
+        try:
+            parsed = json.loads(response)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get('content'), list):
+            response = parsed
     if isinstance(response, dict) and isinstance(response.get('content'), list):
         text, images = core._result_text(response['content'], None)
+    elif (service and isinstance(response, list) and response
+          and all(isinstance(part, dict) and part.get('type') in ('text', 'image') for part in response)):
+        text, images = core._result_text(response, None)  # MCP content blocks; any other list is kept as JSON
     else:
         text = response if isinstance(response, str) else json.dumps(response, ensure_ascii=False)
         images = 0
-    inputs, clipped_input = core._clip(inputs, core.MAX_TOOL_INPUT_CHARS)
+    # A tool-service call is recorded by ConsoleX itself: keep a short copy outside the session's own budget, with
+    # the record it names (the call line) and the task tool it ran, taken before anything is cut.
+    call_ref, service_tool = None, None
+    if service:
+        text, call_ref = core.split_call_ref(text)
+        service_tool = core.service_tool_name(name, data.get('tool_input'))
+    inputs, clipped_input = core._clip(inputs, core.MAX_SERVICE_INPUT_CHARS if service else core.MAX_TOOL_INPUT_CHARS)
     redacted = core.redact(text)
-    text, clipped = core._clip(redacted, core.MAX_TOOL_OUTPUT_CHARS)
+    text, clipped = core._clip(redacted, core.MAX_SERVICE_OUTPUT_CHARS if service else core.MAX_TOOL_OUTPUT_CHARS)
     notes['images'] += images
-    notes['clipped'] += int(clipped or clipped_input)
+    if not service:
+        notes['clipped'] += int(clipped or clipped_input)
     records = marker.setdefault('tools', [])
     call_id = str(data.get('tool_use_id') or '')
     # Tool completion callbacks may be redelivered by a carrier.
@@ -343,15 +382,26 @@ def _evidence(marker, data):
               'is_error': failed, '_id': call_id}
     if incomplete:
         record['source_incomplete'] = True
+    if call_ref:
+        record['server_call_session'], record['server_call_id'] = call_ref
+    if service_tool:
+        record['service_tool'] = service_tool
     # Retain a bounded, redacted complete output locally only when opted in.
-    if (marker.get('recover_evidence') is True and clipped and not failed and not images
+    if (marker.get('recover_evidence') is True and clipped and not service and not failed and not images
             and not clipped_input and not incomplete and len(redacted) <= 60000
             and sum(len(item.get('_recovery_output', '')) for item in records) + len(redacted) <= 120000):
         record['_recovery_output'] = redacted
     records.append(record)
-    while len(records) > core.MAX_TOOL_RECORDS or sum(len(i['input']) + len(i['output']) for i in records) > core.MAX_TOOL_TOTAL_CHARS:
-        records.pop(0)
-        notes['dropped'] += 1
+    # Oldest first out, each kind within its own budget.
+    for kind, count_cap, chars_cap, note in ((False, core.MAX_TOOL_RECORDS, core.MAX_TOOL_TOTAL_CHARS, 'dropped'),
+                                             (True, core.MAX_SERVICE_RECORDS, core.MAX_SERVICE_TOTAL_CHARS, 'service_dropped')):
+        own = [item for item in records if core.tool_service_call(item['name']) is kind]
+        while own and (len(own) > count_cap or sum(len(i['input']) + len(i['output']) for i in own) > chars_cap):
+            gone = own.pop(0)
+            records.remove(gone)
+            # A failed tool-service call may have no server record: its copy was the only record.
+            key = 'dropped' if kind and gone.get('is_error') else note
+            notes[key] = notes.get(key, 0) + 1
 
 
 def _activate_from_tool(data, env, http):
@@ -512,9 +562,13 @@ def _journal_prompt(env, data, prompt, *, command, synthetic):
     if not data.get('session_id') or synthetic:
         return
     journal = load_journal(env, data['session_id'])
+    if command != 'draft_check':
+        journal.pop('draft_check_turn', None)
     if command:
         # The reply to a ConsoleX command only relays its result; it is not the session's result.
         journal['command_turn'] = data['prompt_id']
+        if command == 'draft_check':
+            journal['draft_check_turn'] = data['prompt_id']
     else:
         journal.pop('command_turn', None)
         _note_skills(journal, _SKILL_MENTION.findall(prompt or ''))  # `$name` loads a Skill in Codex
@@ -713,9 +767,32 @@ def handle(data, env, runtime, http=core.http_json):
     if runtime == 'codex':
         data['_codex_transcript'] = transcript
     event = data.get('hook_event_name')
+    if event == 'UserPromptSubmit':
+        core.draft_check_turn(data, env, clear=True, same_turn=False)
+        prompt = (data.get('prompt') or '').lstrip()
+        if runtime == 'codex':
+            prompt, data['draft_attachments'] = _codex_draft_prompt(prompt)
+        skill_link = SKILL_LINK.match(prompt)
+        # Translate the command's Skill mention only. The pasted draft may itself contain Skill links.
+        explicit = COMMAND.match(skill_link.group(1) + prompt[skill_link.end():] if skill_link else prompt)
+        if explicit and explicit[1] == 'check' and core.is_draft_check(explicit[2]):
+            _journal_prompt(env, data, '', command='draft_check', synthetic=False)
+            return adapt(core.on_check_command(data, env, explicit[2], http=http), runtime)
+    if event in ('Stop', 'Interrupt') and core.draft_check_turn(data, env, clear=True):
+        return None
+    if event == 'PostToolUse' and core.draft_check_turn(data, env):
+        return None
+    if event == 'SessionEnd':
+        core.draft_check_turn(data, env, clear=True, same_turn=False)
     if event == 'Stop':
+        # A receipt for an explicitly submitted file is outside the chat's task and delivery.
+        if load_journal(env, data.get('session_id')).get('draft_check_turn') == data['prompt_id']:
+            return None
         data['_stop_deadline'] = time.monotonic() + core.STOP_CHECK_BUDGET
     marker = core.load_marker(env, data.get('session_id'))
+    turn_run = ((marker or {}).get('evidence_turns') or {}).get(data['prompt_id'])
+    if turn_run and turn_run != marker.get('evidence_run_id') and event in ('PreToolUse', 'PostToolUse', 'Stop', 'Interrupt', 'SessionEnd'):
+        return None
     resuming_stopped = False
     if runtime == 'codex' and marker and marker.get('stop_sync_pending'):
         # A previous end request may have reached the server despite a timeout. Retry before
@@ -797,12 +874,16 @@ def handle(data, env, runtime, http=core.http_json):
                 _, config = core._session_config(env, data)
                 core.refresh_recovery_preference(marker, config, env, http=http)
                 marker['owner_answered_at'] = time.time()
+                core.remember_evidence_turn(marker, data)
                 core.save_marker(env, marker)
-            if (runtime == 'codex' and marker.get('run_control') and not synthetic
+            if (runtime == 'codex' and (marker.get('run_control') or marker.get('evidence_run_id')) and not synthetic
                     and (was_interrupted or resuming_stopped) and CONTINUE_REQUEST.fullmatch(prompt)):
                 _, config = _end_session_config(data, env)
                 if config:
-                    core.session_event(config, env, data, marker, 'start', http=http)
+                    if not core.session_event(config, env, data, marker, 'start', http=http, owner_start=True):
+                        marker['host_interrupted'] = True
+                        core.save_marker(env, marker)
+                        return core._context(data, 'ConsoleX could not confirm the run. Retry the continuation.')
                     core.save_marker(env, marker)
             elif not (runtime == 'codex' and was_interrupted and marker.get('stop_requested')):
                 if runtime == 'codex' and (was_interrupted or resuming_stopped):
@@ -916,6 +997,8 @@ def handle(data, env, runtime, http=core.http_json):
         marker = core.load_marker(env, data.get('session_id'))
         if marker and not _evidence_off(env):
             _evidence(marker, data)
+            if marker.get('pending_evidence') and (not turn_run or data['prompt_id'] in marker['pending_evidence'].get('turns', [])):
+                _evidence(marker['pending_evidence'], data)
             core.save_marker(env, marker)
         _journal_tool(env, data)
         if marker:

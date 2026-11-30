@@ -75,4 +75,5 @@ In an unattended run (a scheduled task or an isolated headless run), follow auth
 Never invent facts, sources or approvals to pass a check, and do not add content only because a check named it; if a failed item asks for something the method never mentioned, say so to the owner. Do not submit another attempt after a report-only result until the owner authorizes it.
 
 - `$consolex-check` checks the latest reply now; `$consolex-check off` stops checking this session.
+- To check an existing draft, the user types `$consolex-check <task UUID>` followed by a request naming a local UTF-8 text file or containing the draft text. Use `consolex_submit_draft` only with the hook's draft check note for that request.
 - Every checked attempt appears in the task's run history in ConsoleX, labelled "External · Codex".

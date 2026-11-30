@@ -44,6 +44,8 @@ You can type these commands, or ask Codex in plain words ("add 小语评球 to t
 | `$consolex-start <task> [-- request]` | Does a task in this session without adding it as a Skill; the delivery is checked as usual. Give words from its name or its ConsoleX link. |
 | `$cx-<task name>` | Starts the task. |
 | `$consolex-check [off]` | Checks the current task's latest delivery now; `off` turns checks off for this session. |
+| `$consolex-check <task UUID> Could you check this draft?` | Paste the draft in the same message or select a UTF-8 file with @. To include a reference, say “Check @draft.md against @notes.txt.” The agent returns the link to the new run. |
+| `$consolex-check "<task name or UUID>" -- "<file path>"` | Queue an acceptance check on an existing UTF-8 text file without running a task. Up to 60,000 characters. Follow the returned Runs link for the result. |
 | `$consolex-save [task name]` | Sends this session to ConsoleX as a task draft that you review and save there. Type it yourself. |
 | `$consolex-logout [api address \| all]` | Disconnects this computer. Type it yourself. If this computer is connected to more than one ConsoleX address, it lists them and disconnects nothing until you name one or `all`. If ConsoleX cannot be reached the connection is kept so you can retry; add `--local` to forget it on this computer only. You can also remove computers in ConsoleX under Settings › Coding agents. |
 
