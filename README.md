@@ -91,7 +91,11 @@ Everything runs locally with your user permissions.
 - `~/.consolex/started/`: tasks started without adding them, and their supporting Skills. Codex reads these by path.
 - `~/.consolex/codex/sessions`: session state, kept for 7 days. `~/.consolex/codex-isolated/` and `~/ConsoleX/<task>/`: isolated runs, only when you run one.
 
-**Sent to ConsoleX with a delivery.** The delivery (the reply, or the text files it names), the "Needs your confirmation" items, the model id, and the tool calls of this session since the task started: commands, URLs, queries and file paths with their results. Long outputs are shortened, images are not sent, and keys and tokens are masked. Only the latest 80 tool calls are sent, so use one session per task. Set `CONSOLEX_TOOL_EVIDENCE=off` to send only the delivery.
+**Sent to ConsoleX with a delivery.** The delivery (the reply, or the text files it names), the "Needs your confirmation" items, the model id, and the tool calls of this session since the task started: commands, URLs, queries and file paths with their results. Long outputs are shortened, images are not sent, and keys and tokens are masked. Only the latest 80 tool calls are sent, so use one session per task. The same records are also sent while the session works; see the next paragraph.
+
+**Sent while a task session works.** From the moment you start a task (a `$cx-…` skill or `$consolex-start`) until that session ends, the plugin tells ConsoleX what the session is doing: at most every 30 seconds while it works, and once when it ends. This happens before any delivery. Each update carries the session's tool calls since the task started with their results (the latest 80, shortened, keys and tokens masked), the visible model replies and tool requests in the order they happened (up to 400 entries; the model's private reasoning is never sent), and the messages you typed in that session since the task started (the latest 40, keys and tokens masked). ConsoleX shows them as the run in progress, and the check reads your messages as the request and the rest as evidence. `CONSOLEX_TOOL_EVIDENCE=off` stops the tool calls, results and model replies; your messages are still sent, because the check needs the request. A session in which you never started a task sends nothing.
+
+Masking covers passwords, tokens and keys written as settings (`AWS_SECRET_ACCESS_KEY=…`, `password: …`), passwords inside addresses (`postgres://user:…@host`), `Authorization` and `Cookie` headers, `curl -u user:…`, private key blocks, and issued key formats (JSON Web Tokens, OpenAI, Stripe, GitHub, GitLab, Slack, AWS, Google, Hugging Face). It cannot recognise a secret that has no such shape, so keep those out of a task session.
 
 **Fetched from ConsoleX.** Your task list, a task's method and the Skills it uses, the connection reported by ConsoleX (`$consolex-status`), and check results.
 
@@ -103,7 +107,7 @@ Everything runs locally with your user permissions.
 
 | Variable | Effect |
 | --- | --- |
-| `CONSOLEX_TOOL_EVIDENCE=off` | Send only the delivery, not the session's tool calls. |
+| `CONSOLEX_TOOL_EVIDENCE=off` | Do not send the session's tool calls or model replies. The delivery and your messages in the session are still sent. |
 | `CONSOLEX_NO_BROWSER=1` | `$consolex-login` prints the link instead of opening the browser. |
 | `CONSOLEX_HOME` | Folder for the connection (default `~/.consolex`). |
 | `CONSOLEX_SKILLS_DIR` | Where `$consolex-add` installs Skills (default `~/.agents/skills`). |
