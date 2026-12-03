@@ -107,7 +107,23 @@ def _write_text(path, text, prefix):
     os.replace(temporary, path)
 
 
-def uninstall(codex_home, skills_dir, data_dir):
+def _is_owned_command_skill(path):
+    if path.is_symlink() or not path.is_dir():
+        return False
+    marker = path / '.consolex-owned'
+    return (not marker.is_symlink() and marker.is_file() and
+            marker.read_text(encoding='utf-8', errors='replace').strip() == OWNER)
+
+
+def _remove_owned_command_skills(directory):
+    if not directory or not directory.is_dir():
+        return
+    for skill in directory.glob('consolex-*'):
+        if _is_owned_command_skill(skill):
+            shutil.rmtree(skill)
+
+
+def uninstall(codex_home, skills_dir, data_dir, *, legacy_skills_dir=None):
     codex_home, skills_dir, data_dir = map(lambda p: Path(p).expanduser().resolve(), (codex_home, skills_dir, data_dir))
     config_path = codex_home / 'hooks.json'
     if config_path.exists():
@@ -130,15 +146,17 @@ def uninstall(codex_home, skills_dir, data_dir):
     toml_path = codex_home / 'config.toml'
     if toml_path.exists() and MCP_BLOCK.search(toml_path.read_text(encoding='utf-8')):
         _write_text(toml_path, mcp_config(toml_path.read_text(encoding='utf-8'), None), '.consolex-config-')
-    for skill in skills_dir.glob('consolex-*'):
-        if skill.is_dir() and (skill / '.consolex-owned').is_file():
-            shutil.rmtree(skill)
+    _remove_owned_command_skills(skills_dir)
+    if legacy_skills_dir is not None:
+        legacy = Path(legacy_skills_dir).expanduser().resolve()
+        if legacy != skills_dir:
+            _remove_owned_command_skills(legacy)
     target = data_dir / 'codex-integration'
     if (target / '.consolex-owned').is_file():
         shutil.rmtree(target)
 
 
-def install(codex_home, skills_dir, data_dir, *, source=None):
+def install(codex_home, skills_dir, data_dir, *, source=None, legacy_skills_dir=None):
     source = Path(source).resolve() if source else Path(__file__).resolve().parent / 'plugins/consolex'
     if not (source / 'scripts/consolex_core.py').is_file():
         raise ValueError('Build first: python3 integrations/coding_agents/build.py')
@@ -161,7 +179,7 @@ def install(codex_home, skills_dir, data_dir, *, source=None):
     # Validate collisions before writing anything. Only replace our own Skills.
     for skill in (source / 'skills').iterdir():
         destination = skills_dir / skill.name
-        if destination.exists() and not (destination / '.consolex-owned').is_file():
+        if (destination.exists() or destination.is_symlink()) and not _is_owned_command_skill(destination):
             raise ValueError('Refusing to replace an existing Skill: %s' % destination)
     if target.exists() and not (target / '.consolex-owned').is_file():
         raise ValueError('Refusing to replace an unowned integration directory')
@@ -206,18 +224,26 @@ def install(codex_home, skills_dir, data_dir, *, source=None):
         if toml_path.exists() and not (codex_home / 'config.before-consolex.toml').exists():
             shutil.copy2(toml_path, codex_home / 'config.before-consolex.toml')
         _write_text(toml_path, toml_updated, '.consolex-config-')
+    if legacy_skills_dir is not None:
+        legacy = Path(legacy_skills_dir).expanduser().resolve()
+        if legacy != skills_dir:
+            _remove_owned_command_skills(legacy)
     return target
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--codex-home', default=os.environ.get('CODEX_HOME') or str(Path.home() / '.codex'))
-    parser.add_argument('--skills-dir', default=str(Path.home() / '.agents/skills'))
+    parser.add_argument('--skills-dir', default=None,
+                        help='Where consolex-* command Skills are installed (default: <codex-home>/skills)')
     parser.add_argument('--data-dir', default=os.environ.get('CONSOLEX_HOME') or str(Path.home() / '.consolex'))
     parser.add_argument('--uninstall', action='store_true', help='Remove only ConsoleX-owned hooks and Skills; keep shared sign-in')
     args = parser.parse_args()
+    skills_dir = args.skills_dir or str(Path(args.codex_home).expanduser() / 'skills')
+    legacy_skills_dir = None if args.skills_dir else (Path.home() / '.agents/skills')
     try:
-        (uninstall if args.uninstall else install)(args.codex_home, args.skills_dir, args.data_dir)
+        (uninstall if args.uninstall else install)(args.codex_home, skills_dir, args.data_dir,
+                                                   legacy_skills_dir=legacy_skills_dir)
     except (ValueError, OSError) as exc:
         parser.exit(1, 'ConsoleX installation failed: %s\n' % exc)
     print('ConsoleX integration removed; restart Codex. Shared sign-in was kept.' if args.uninstall else

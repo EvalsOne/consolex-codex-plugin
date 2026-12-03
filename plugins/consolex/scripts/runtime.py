@@ -706,7 +706,7 @@ def _native_task_tool(data, env, http):
     if problem:
         return {'text': _native_text(problem, env['CONSOLEX_RUNTIME']), 'is_error': True}
     if marker and marker.get('checkpoint_required'):
-        tool_input = {key: data[key] for key in ('task', 'tool', 'arguments') if key in data}
+        tool_input = {key: data[key] for key in ('task', 'tool', 'arguments', 'arguments_json') if key in data}
         if execution_id:
             tool_input['execution_id'] = execution_id
         guarded = core.checkpoint_hook({'hook_event_name': 'PreToolUse', 'session_id': data.get('session_id'),
@@ -717,7 +717,8 @@ def _native_task_tool(data, env, http):
             return {'text': _native_text(str(hook.get('permissionDecisionReason') or 'ConsoleX stage check blocked this action.'),
                                          env['CONSOLEX_RUNTIME']), 'is_error': True}
     text, is_error = core.run_task_tool(env, data.get('task'), data.get('tool'), data.get('arguments'),
-                                        data.get('session_id'), http=http, cwd=data.get('cwd'), execution_id=execution_id)
+                                        data.get('session_id'), http=http, cwd=data.get('cwd'), execution_id=execution_id,
+                                        arguments_json=data.get('arguments_json'))
     return {'text': core.command_text(text, env) if is_error else text, 'is_error': is_error}
 
 

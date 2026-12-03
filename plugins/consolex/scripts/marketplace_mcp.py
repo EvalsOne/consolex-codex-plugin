@@ -48,7 +48,7 @@ def bootstrap():
                         if p.name == 'cache' and p.parent.name == 'plugins'), None)
     codex_home = Path(os.environ.get('CODEX_HOME') or cached_home or home / '.codex').expanduser()
     data = Path(os.environ.get('CONSOLEX_HOME') or home / '.consolex').expanduser()
-    skills = Path(os.environ.get('CONSOLEX_SKILLS_DIR') or home / '.agents/skills').expanduser()
+    skills = codex_home / 'skills'
     marker = data / 'codex-integration' / '.consolex-marketplace-version'
     if marker.is_file() and marker.read_text(encoding='utf-8').strip() == source_version:
         return
@@ -60,7 +60,7 @@ def bootstrap():
         spec = importlib.util.spec_from_file_location('consolex_marketplace_installer', path)
         installer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(installer)
-        installer.install(codex_home, skills, data, source=root)
+        installer.install(codex_home, skills, data, source=root, legacy_skills_dir=home / '.agents/skills')
         marker.write_text(source_version + '\n', encoding='utf-8')
 
 

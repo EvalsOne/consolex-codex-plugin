@@ -24,7 +24,7 @@ codex plugin add consolex@consolex-codex
 
 Start a new Codex chat and send a message once to finish setup. ConsoleX installs its user-level hooks, command Skills and local MCP server. Its ConsoleX MCP calls are pre-approved, subject to each task's tool permissions. Start another chat, open `/hooks`, and review and trust **ConsoleX delivery checks**. Then run `$consolex-login` and approve the matching code in your browser. If another ConsoleX address is this computer's default, use `$consolex-login https://api.consolex.ai` to select production.
 
-Marketplace setup uses the standard `~/.consolex` and `~/.agents/skills` locations: tested hosts do not forward arbitrary shell overrides to the plugin MCP process. For a custom `CONSOLEX_HOME` or `CONSOLEX_SKILLS_DIR`, use the standalone installer with its path options instead.
+Marketplace setup uses the standard `~/.consolex` data folder and installs the `consolex-…` command Skills in `$CODEX_HOME/skills` (default `~/.codex/skills`): tested hosts do not forward arbitrary shell overrides to the plugin MCP process. For custom paths, use the standalone installer with its path options instead.
 
 The first chat prepares the integration because tested Codex CLI versions discover marketplace plugins but do not execute their bundled hooks. If the hooks do not appear in the next chat, check that the plugin is enabled and its setup MCP server started successfully. On updates, run `codex plugin marketplace upgrade consolex-codex`, then start a chat to refresh the installation and review any changed hooks in a new chat. The setup preserves existing unrelated hooks and refuses to replace an unowned Skill, integration folder or MCP server.
 
@@ -61,7 +61,7 @@ When adding a task whose name cannot form a readable Skill name (for example, a 
 - Copies the integration to `~/.consolex/codex-integration`.
 - Adds the ConsoleX hooks to `~/.codex/hooks.json` (`SessionStart`, `UserPromptSubmit`, `PreToolUse` on `request_user_input` and the tools of the `consolex` MCP server, `PostToolUse`, `Stop`, `SessionEnd`, `Interrupt`). Your other hooks are kept, and the file is first backed up to `hooks.before-consolex.json`. Hooks are never trusted for you.
 - Adds a marked block to `~/.codex/config.toml` that registers the MCP server `consolex` (backed up first to `config.before-consolex.toml`). It is pre-approved because Codex refuses, without asking, an MCP call that needs approval under Full access; your consent is the computer's "Tools and files" permission in ConsoleX. It refuses to install if `config.toml` already defines an MCP server named `consolex`.
-- Installs the `consolex-…` command Skills in `~/.agents/skills`. It never replaces a Skill it did not install.
+- Installs the `consolex-…` command Skills in `~/.codex/skills` (`$CODEX_HOME/skills`), and removes earlier ConsoleX-owned `consolex-…` copies from `~/.agents/skills` so other coding agents do not show duplicate commands. It never replaces or removes a Skill it did not install.
 
 `--codex-home`, `--skills-dir` and `--data-dir` change these locations.
 

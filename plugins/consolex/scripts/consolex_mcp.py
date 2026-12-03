@@ -59,12 +59,15 @@ GATEWAY_TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {'task': TASK_ARGUMENT}, 'required': ['task']}},
     {'name': core.RUN_TASK_TOOL,
      'description': "Run one of a ConsoleX task's tools. ConsoleX runs it with the owner's connections, bills it like a "
-                    'run in ConsoleX and records it. Arguments follow the input schema %s gives.' % core.TASK_TOOLS_TOOL,
+                    'run in ConsoleX and records it. Arguments follow the input schema %s gives. Pass either arguments '
+                    '(JSON object) or arguments_json (JSON-encoded object string; prefer arguments_json when nested keys '
+                    'contain colons, commas, spaces, quotes, or non-ASCII characters).' % core.TASK_TOOLS_TOOL,
      'inputSchema': {'type': 'object', 'properties': {
          'task': TASK_ARGUMENT,
          'tool': {'type': 'string', 'description': 'The tool name from %s.' % core.TASK_TOOLS_TOOL},
          'execution_id': {'type': 'string', 'description': 'Required for stage-protected Claude tasks: use the activation note execution_id.'},
-         'arguments': {'type': 'object', 'description': "The tool's arguments, as its input schema describes."}},
+         'arguments': {'type': 'object', 'description': "The tool's arguments, as its input schema describes."},
+         'arguments_json': {'type': 'string', 'description': "The tool's arguments as a JSON-encoded object string (alternative to arguments; use when keys contain colons, commas, spaces, or non-ASCII characters, e.g. Notion date:...:start properties)."}},
          'required': ['task', 'tool']}},
     {'name': core.RENAME_SKILL_TOOL,
      'description': 'Rename a ConsoleX task Skill added on this computer (cx-…). Use it when the ConsoleX plugin asks you '
@@ -350,7 +353,7 @@ class ToolServer:
                                       arguments.get('include_samples'), http=self.http)
         text, is_error = core.run_task_tool(self.env, arguments.get('task'), arguments.get('tool'), arguments.get('arguments'),
                                             self.session_id, http=self.http, timeout=CALL_TIMEOUT, execution_id=arguments.get('execution_id'),
-                                            session_named=self.session_named)
+                                            session_named=self.session_named, arguments_json=arguments.get('arguments_json'))
         return core.command_text(text, self.env) if is_error else text, is_error
 
     def handle(self, message):

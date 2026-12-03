@@ -3079,8 +3079,37 @@ def _own_mcp_calls(config, env, data, marker, tools):
     return out[-MAX_SERVICE_RECORDS:]
 
 
+def parse_task_tool_arguments(arguments=None, arguments_json=None):
+    """(dict | None, error_message | None): decode task-tool arguments from an object or JSON object string."""
+    if arguments is not None and arguments_json is not None:
+        return None, 'Pass either arguments or arguments_json, not both.'
+    if arguments_json is not None:
+        if not isinstance(arguments_json, str):
+            return None, 'arguments_json must be a JSON object string.'
+        try:
+            parsed = json.loads(arguments_json)
+        except (TypeError, ValueError) as exc:
+            return None, 'arguments_json is not valid JSON: %s' % getattr(exc, 'msg', exc)
+        if not isinstance(parsed, dict):
+            return None, 'arguments_json must decode to a JSON object.'
+        return parsed, None
+    if arguments is None:
+        return {}, None
+    if isinstance(arguments, dict):
+        return arguments, None
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+        except (TypeError, ValueError) as exc:
+            return None, 'arguments string is not valid JSON: %s' % getattr(exc, 'msg', exc)
+        if not isinstance(parsed, dict):
+            return None, 'arguments must be a JSON object.'
+        return parsed, None
+    return None, 'arguments must be a JSON object (or pass a JSON object string in arguments_json).'
+
+
 def run_task_tool(env, task, tool, arguments, session_id, http=http_json, cwd=None, timeout=330, execution_id=None,
-                  session_named=True):
+                  session_named=True, arguments_json=None):
     """(text, is_error): one call of the task's ConsoleX tool, run, billed and recorded by ConsoleX.
 
     `session_named`: `session_id` is the host's own session (Claude Code's, DSH's conversation, an isolated run's run
@@ -3088,13 +3117,16 @@ def run_task_tool(env, task, tool, arguments, session_id, http=http_json, cwd=No
     config, problem = _task_ref(env, task, cwd)
     if not config:
         return problem, True
+    parsed_arguments, problem = parse_task_tool_arguments(arguments, arguments_json)
+    if problem:
+        return problem, True
     token = _token(config, env)
     if not token:
         return 'ConsoleX is not connected on this computer; run /consolex:login.', True
     effective_session = str(session_id or '')[:128] or 'session-' + uuid.uuid4().hex
     payload = {
         'session_id': effective_session, 'call_id': new_tool_call_id(),
-        'tool': str(tool or ''), 'arguments': arguments if isinstance(arguments, dict) else {},
+        'tool': str(tool or ''), 'arguments': parsed_arguments,
         'session_named': bool(session_named and session_id), **({'execution_id': execution_id} if execution_id else {})}
     status, body = http('POST', _task_url(config, env, 'tools/call'), token, payload, timeout=timeout)
     return task_tool_reply(env, config.get('task_uuid'), payload, status, body, 'consolex_run_task_tool:' + payload['tool'])
@@ -3443,7 +3475,13 @@ def checkpoint_hook(data, env, http=http_json):
                     return None
                 args[field] = execution_id
                 return {'hookSpecificOutput': {'hookEventName': event, 'updatedInput': args}}
-            tool_args = args.get('arguments') or {} if gateway else {k: v for k, v in args.items() if k != field}
+            if gateway:
+                tool_args, problem = parse_task_tool_arguments(args.get('arguments'), args.get('arguments_json'))
+                if problem:
+                    return {'hookSpecificOutput': {'hookEventName': event, 'permissionDecision': 'deny',
+                                                   'permissionDecisionReason': problem}}
+            else:
+                tool_args = {k: v for k, v in args.items() if k != field}
             code, response = checkpoint_request(config, env, {'operation': 'inspect', 'execution_id': execution_id,
                 'session_id': data.get('session_id'), 'call_id': data.get('tool_use_id') or uuid.uuid4().hex,
                 'tool': args.get('tool') if gateway else name.split('__', 2)[-1], 'arguments': tool_args}, http=http,
